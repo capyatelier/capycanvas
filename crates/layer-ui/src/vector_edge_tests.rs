@@ -140,12 +140,13 @@ fn undo_pressed_during_a_held_path_drag_waits_for_the_drag_and_stays_refused() {
     invoke(&mut s, CommandId::Move);
     let at = surface_at(&s, [400., 500.]);
     press(&mut s, 5, &[at, at]);
-    s.renderer_mut().painting_unready = true;
+    s.renderer_mut().settling = true;
     hold(&mut s, 100, &[[400., 500.], [400., 540.], [400., 580.]]);
+    assert!(s.holding_input());
     key(&mut s, "z", true, true, false);
     key(&mut s, "z", false, true, false);
     release(&mut s, 103, [400., 600.]);
-    s.renderer_mut().painting_unready = false;
+    s.renderer_mut().settling = false;
     for frame in 20..40 { s.frame(frame * 10_000_000, frame * 10_000_000).unwrap(); }
     let object = s.engine.document().scene().vector_layer(handle).unwrap().clone();
     let first = |id: u64| object.paths().find(|(_, path)| path.id.0 == id).map(|(_, path)| path.geometry.subpaths()[0].anchor(0).point());

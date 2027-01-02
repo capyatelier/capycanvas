@@ -2894,6 +2894,7 @@ mod tests {
         object.affine = layer_core::Affine64([1., 0., 0., 1., 100., 100.]);
         let (layer, edit) = document.create_object_layer_edit("Photo", object, None, 0).unwrap();
         document.apply(edit).unwrap();
+        let base = document.working.occurrence.unwrap();
         let image = document.scene().object_handle(layer).unwrap();
         let (_reference, mut host) = gpu_document_host(layer_ui::Platform::Android, document);
         host.resize(1280, 960, 1.).unwrap();
@@ -2903,7 +2904,7 @@ mod tests {
         while !host.startup.brush_ready { frame_step(&mut host, &clock, deadline); }
         let choose = UiAction::Layer { action: layer_ui::LayerAction::Select { id: layer_ui::occurrence_token(layer), mask: false } };
         host.dispatch(UiAction::Layer { action: layer_ui::LayerAction::AddMask { id: layer_ui::occurrence_token(layer), replace: false } }).unwrap();
-        host.dispatch(choose).unwrap();
+        host.dispatch(choose.clone()).unwrap();
         host.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Move } }).unwrap();
         assert!(!host.session.paint_ready(), "the first mask needs shaders the drawing did not use before");
         host.dispatch(UiAction::SetZoom { zoom: 1. }).unwrap();
@@ -2916,22 +2917,38 @@ mod tests {
             pointer(host, id, 1, 0, &records, false).unwrap();
         };
         let saving = |host: &NativeHost| host.session.command_disabled_reason(layer_ui::CommandId::SaveDocumentAs).is_none();
-        contact(&mut host, 6, &[([140., 140.], 1.)]);
-        assert!(host.session.holding_input() && !saving(&host), "a held contact keeps saving waiting");
-        contact(&mut host, 6, &[([140., 140.], 4.)]);
-        assert!(!host.session.holding_input() && saving(&host), "a cancelled held contact releases saving");
-        contact(&mut host, 7, &[([140., 140.], 1.), ([155., 150.], 2.), ([170., 160.], 3.)]);
-        assert!(host.session.holding_input() && !saving(&host), "a later save waits for the held drag");
-        while host.session.holding_input() { frame_step(&mut host, &clock, deadline); }
-        assert!(saving(&host), "delivering the drag releases saving");
+        contact(&mut host, 6, &[([140., 140.], 1.), ([155., 150.], 2.), ([170., 160.], 3.)]);
+        assert!(!host.session.holding_input() && saving(&host), "cold Move runs immediately without blocking saving");
         for _ in 0..4 { frame_step(&mut host, &clock, deadline); }
         let affine = host.session.engine().document().scene().object(image).unwrap().affine.0;
         assert_eq!(affine[..4], [1., 0., 0., 1.]);
         let [.., x, y] = affine;
-        assert!((x - 130.).abs() < 0.5 && (y - 120.).abs() < 0.5, "the held drag moved the image: {x}, {y}");
+        assert!((x - 130.).abs() < 0.5 && (y - 120.).abs() < 0.5, "cold Move shifted the image once: {x}, {y}");
+
+        host.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Select { id: layer_ui::occurrence_token(layer), mask: true } }).unwrap();
+        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Brush }).unwrap();
+        assert!(!host.session.paint_ready(), "mask painting still waits for its shaders");
+        contact(&mut host, 7, &[([140., 140.], 1.), ([155., 150.], 2.), ([170., 160.], 3.)]);
+        assert!(host.session.holding_input() && !saving(&host), "a held raster mask stroke keeps saving waiting");
+        while host.session.holding_input() { frame_step(&mut host, &clock, deadline); }
+        assert!(saving(&host), "delivering the stroke releases saving");
+        for _ in 0..4 { frame_step(&mut host, &clock, deadline); }
         assert!(host.session.paint_ready());
-        contact(&mut host, 8, &[([500., 400.], 1.), ([500., 400.], 3.)]);
-        assert!(!host.session.holding_input() && saving(&host), "a contact while painting is ready is never held");
+        assert_eq!(host.session.engine().metrics().committed_strokes, 1);
+
+        host.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Select { id: layer_ui::occurrence_token(base), mask: false } }).unwrap();
+        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SelectAll }).unwrap();
+        host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::FillSelection }).unwrap();
+        host.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Move } }).unwrap();
+        assert!(host.session.engine().raster_backing_pending(), "FillSelection leaves real raster backing pending");
+        contact(&mut host, 8, &[([140., 140.], 1.)]);
+        assert!(host.session.holding_input() && !saving(&host), "a Move contact held for pending backing keeps saving waiting");
+        contact(&mut host, 8, &[([140., 140.], 4.)]);
+        assert!(!host.session.holding_input() && saving(&host), "cancelling a held Move contact releases saving");
+        while host.session.engine().raster_backing_pending() { frame_step(&mut host, &clock, deadline); }
+        host.dispatch(choose.clone()).unwrap();
+        contact(&mut host, 9, &[([500., 400.], 1.), ([500., 400.], 3.)]);
+        assert!(!host.session.holding_input() && saving(&host), "a contact while ready is never held");
     }
     #[test]
     fn one_undo_restores_the_presented_picture_of_a_moved_object_layer() {
@@ -4384,43 +4401,50 @@ mod tests {
             host.dispatch(UiAction::Invoke { command }).unwrap();
             frame(&mut host);
         }
+        host.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
         host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ScaleRotate }).unwrap();
         while host.session.engine().transform_preview().is_none() { frame(&mut host); }
         host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::TransformDistort }).unwrap();
         let surface = layer_core::Affine(host.session.state().camera.document_to_surface());
         let view_revision = host.session.state().camera.revision;
         let [corner, target] = [Point { x: 256., y: 0. }, Point { x: 216., y: 30. }].map(|p| surface.map(p));
-        assert!(!host.session.paint_ready(), "the transform is not prepared before its first frame");
-        for (step, (phase, at)) in
-            [(PenPhase::Down, corner), (PenPhase::Move, target), (PenPhase::Up, target)].into_iter().enumerate()
-        {
-            let event = PenEvent {
-                device_id: 1,
-                sequence: 0,
-                timestamp_ns: clock.get() + step as u64 * 1_000_000,
-                view_revision,
-                surface_position: at,
-                pressure: 0.5,
-                tilt_radians: [0.; 2],
-                twist_radians: 0.,
-                distance: 0.,
-                phase,
-                tool: ToolKind::Pen,
-                flags: SampleFlags::PRIMARY,
-            };
-            host.pointer_event(event, PointerButton::Primary).unwrap();
-        }
-        assert!(host.session.holding_input(), "the contact waits instead of being dropped");
-        while host.session.holding_input() {
-            frame(&mut host);
-        }
+        let send_pen = |host: &mut NativeHost, id: u64, samples: &[(PenPhase, Point)]| {
+            for (step, (phase, at)) in samples.iter().enumerate() {
+                let event = PenEvent {
+                    device_id: id,
+                    sequence: 0,
+                    timestamp_ns: clock.get() + step as u64 * 1_000_000,
+                    view_revision,
+                    surface_position: *at,
+                    pressure: 0.5,
+                    tilt_radians: [0.; 2],
+                    twist_radians: 0.,
+                    distance: 0.,
+                    phase: *phase,
+                    tool: ToolKind::Pen,
+                    flags: SampleFlags::PRIMARY,
+                };
+                host.pointer_event(event, PointerButton::Primary).unwrap();
+            }
+        };
+        let saving = |host: &NativeHost| host.session.command_disabled_reason(layer_ui::CommandId::SaveDocumentAs).is_none();
+        assert!(host.session.engine().raster_backing_pending(), "opening transform has real pending backing");
+        send_pen(&mut host, 1, &[(PenPhase::Down, corner)]);
+        assert!(host.session.holding_input() && !saving(&host), "real pending backing holds Transform contact and Save");
+        send_pen(&mut host, 1, &[(PenPhase::Cancel, corner)]);
+        assert!(!host.session.holding_input() && saving(&host), "Cancel releases held Transform contact and Save");
+
+        while host.session.engine().raster_backing_pending() { frame(&mut host); }
+        assert!(!host.session.paint_ready(), "underlying wash brush is still cold");
+        send_pen(&mut host, 2, &[(PenPhase::Down, corner), (PenPhase::Move, target), (PenPhase::Up, target)]);
+        assert!(!host.session.holding_input() && saving(&host), "cold Transform Distort runs without waiting on paint shaders");
         frame(&mut host);
         let map = host.session.engine().transform_preview().unwrap().targets[0].transform.clone();
         let projective = map.projective().expect("the corner drag retains a homography");
         let moved = projective.map(Point { x: 256., y: 0. }).unwrap();
         assert!(
             (moved.x - 216.).abs() < 0.5 && (moved.y - 30.).abs() < 0.5,
-            "the replayed drag moves the corner it grabbed once: {moved:?}"
+            "the cold Distort drag moves the corner it grabbed once: {moved:?}"
         );
     }
 

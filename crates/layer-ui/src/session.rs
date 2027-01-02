@@ -6806,6 +6806,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn take_pen_cancel(&mut self, id:u64,tool:layer_engine::ToolKind) -> Option<PenEvent> {self.pen_input.cancel(id,tool)}
 
+    fn settle_eraser_end_with(&mut self, event: &mut PenEvent, start: Option<&mut deferred_edits::CapturedPenStart>) -> bool {
+        let Some(captured) = start else { self.eraser_end(event); return false; };
+        let (before, colors) = ((self.layer_interaction.tool, self.state.brush.preset, self.is_erasing()), self.state.colors.clone());
+        self.eraser_end(event);
+        let brush_changed = (self.layer_interaction.tool, self.state.brush.preset, self.is_erasing()) != before;
+        let color_changed = self.state.colors != colors;
+        if brush_changed {
+            let (p, t) = (self.engine.configured_pressure_curve().clone(), self.engine.configured_tilt_curve().clone());
+            captured.brush = Some(self.capture_brush_start(event, &p, &t, None));
+            captured.source = Some(self.engine.contact_settings_ref().source());
+        }
+        if color_changed { captured.color = Some(self.state.colors.clone()); }
+        if brush_changed || color_changed { captured.resolved = None; self.request_and_resolve_pen_start(event, captured, false); }
+        brush_changed || color_changed
+    }
+
     fn pen_ready(
         &mut self, mut event: PenEvent, start: &mut Option<Box<deferred_edits::CapturedPenStart>>,
         ink: Option<deferred_edits::InkPatch>, immediate: bool,
@@ -6817,24 +6833,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Ok(());
         }
-        if let Some(captured) = start.as_deref_mut() {
-            let before_hold = (self.layer_interaction.tool, self.state.brush.preset, self.is_erasing(), self.state.colors.slot);
-            self.eraser_end(&mut event);
-            let after_hold = (self.layer_interaction.tool, self.state.brush.preset, self.is_erasing(), self.state.colors.slot);
-            if after_hold != before_hold {
-                if after_hold.0 != before_hold.0 || after_hold.1 != before_hold.1 || after_hold.2 != before_hold.2 {
-                    let (pressure, tilt) = (self.engine.configured_pressure_curve().clone(), self.engine.configured_tilt_curve().clone());
-                    captured.brush = Some(self.capture_brush_start(&event, &pressure, &tilt, None));
-                    captured.source = Some(self.engine.contact_settings_ref().source());
-                }
-                if after_hold.3 != before_hold.3 { captured.color = Some(self.state.colors.clone()); }
-                if let (Some(b), Some(c), Some(g), Some(src)) = (&captured.brush, &captured.color, captured.guide, captured.source) {
-                    captured.resolved = Some(self.build_contact_settings(b, c, g, src));
-                }
-            }
-        } else {
-            self.eraser_end(&mut event);
-        }
+        self.settle_eraser_end_with(&mut event, start.as_deref_mut());
         let (stroke_target, down_tool) = start.as_deref().and_then(|s| s.brush.as_ref())
             .map_or(((self.state.brush.preset, self.is_erasing()), self.state.brush.tool), |b| ((b.preset, b.brush_tool == Tool::Eraser), b.brush_tool));
         let effective_ink = (!event.flags.contains(layer_engine::SampleFlags::PREDICTED)

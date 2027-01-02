@@ -674,6 +674,34 @@ fn a_press_cancelled_while_its_brush_images_load_stays_cancelled_behind_a_held_e
     s.tip_loaded(&color, 16, 16, pixels).unwrap();
     frames(&mut s, 27);
     assert!(s.engine.metrics().committed_strokes == 1 && last_stroke_erased(&s), "a pen cancelled while the eraser before it finishes stays cancelled");
+
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let id = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let (color, pixels) = color_pixels();
+    s.try_mutate_session(|m| {
+        m.tools.second_tips.insert(id, crate::SavedBrushTip::image(layer_core::tip_masks::tip_asset_id(&color)));
+        wet(id, m.tools);
+        m.tools.set_override(id, "second_mode", f32::from(crate::tool_settings::SECOND_MODE_TWO_COLORS), m.localization)
+    }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id }).unwrap();
+    assert!(tip_request(&s, &color).is_some());
+    s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Brush), erase: true };
+    s.pen(eraser(&s, 1, PenPhase::Down));
+    s.pen(eraser(&s, 2, PenPhase::Move));
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(s.engine.has_active_stroke());
+    s.pen(eraser(&s, 3, PenPhase::Up));
+    s.pen(s.stroke_sample(event(&s, 4, PenPhase::Down, 0.5)));
+    s.pen(s.stroke_sample(event(&s, 5, PenPhase::Move, 0.6)));
+    let cancel = s.stroke_sample(event(&s, 6, PenPhase::Cancel, 0.6));
+    assert_eq!(cancel.phase, PenPhase::Cancel, "Cancel stays Cancel while returning from explicit eraser end hold");
+    s.pen(cancel);
+    frames(&mut s, 7);
+    s.tip_loaded(&color, 16, 16, pixels).unwrap();
+    frames(&mut s, 27);
+    assert!(!s.holding_input());
+    assert!(s.engine.metrics().committed_strokes == 1 && last_stroke_erased(&s), "only the erase survives behind explicit eraser end hold");
 }
 
 #[test]

@@ -5596,12 +5596,13 @@ fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock
     s.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
     let op_cid = UiSession::<Recorder>::setting_contact_id(1).unwrap();
     s.dispatch(UiAction::ToolSettingContact { id: "opacity".into(), phase: ContactPhase::Down, value: Some(0.6), gesture_id: 1 }).unwrap();
-    s.renderer_mut().painting_unready = true;
+    s.renderer_mut().settling = true;
     for (seq, phase, pt) in [(1, PenPhase::Down, [120., 160.]), (2, PenPhase::Move, [260., 160.]), (3, PenPhase::Up, [260., 160.])] {
         let mut e = event(&s, seq, phase, 1.);
         e.surface_position = surface_at(&s, pt);
         s.pen(e);
     }
+    assert!(s.holding_input());
     s.dispatch(ControlInput::cancel(op_cid)).unwrap();
     assert!((s.state.brush.opacity - 1.0).abs() < 1e-4);
     for (seq, phase, pt) in [(4, PenPhase::Down, [120., 260.]), (5, PenPhase::Move, [260., 260.]), (6, PenPhase::Up, [260., 260.])] {
@@ -5609,7 +5610,7 @@ fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock
         e.surface_position = surface_at(&s, pt);
         s.pen(e);
     }
-    s.renderer_mut().painting_unready = false;
+    s.renderer_mut().settling = false;
     for f in 2..30 { s.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
     let vo = s.engine.document().scene().vector_layer(layer).unwrap();
     let space = s.engine.document().composition().color.space;
@@ -5636,6 +5637,7 @@ fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock
         e.surface_position = surface_at(&fl, pt);
         fl.pen(e);
     }
+    assert!(fl.holding_input());
     fl.dispatch(ControlInput::cancel(flow_cid)).unwrap();
     fl.renderer_mut().painting_unready = false;
     for f in 2..30 { fl.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
@@ -5655,32 +5657,34 @@ fn captured_vector_line_and_eraser_keep_down_opacity_flow_diameter_and_live_lock
     er.dispatch(UiAction::SetBrushSize { value: 4. }).unwrap();
     let er_cid = UiSession::<Recorder>::setting_contact_id(3).unwrap();
     er.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(60.), gesture_id: 3 }).unwrap();
-    er.renderer_mut().painting_unready = true;
+    er.renderer_mut().settling = true;
     for (seq, phase, pt) in [(4, PenPhase::Down, [200., 224.]), (5, PenPhase::Up, [200., 224.])] {
         let mut e = event(&er, seq, phase, 1.);
         e.surface_position = surface_at(&er, pt);
         er.pen(e);
     }
+    assert!(er.holding_input());
     er.dispatch(ControlInput::cancel(er_cid)).unwrap();
     assert_eq!(er.state.brush.diameter, 4.);
-    er.renderer_mut().painting_unready = false;
+    er.renderer_mut().settling = false;
     for f in 20..40 { er.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
     assert_eq!(er.engine.document().scene().vector_layer(er_layer).unwrap().path_count(), 0, "vector eraser must use captured 60px diameter after Cancel to 4px");
 
     let (mut lk, lk_layer) = vector_session();
     lk.frame(1, 1).unwrap();
-    lk.renderer_mut().painting_unready = true;
+    lk.renderer_mut().settling = true;
     for (seq, phase, pt) in [(1, PenPhase::Down, [120., 160.]), (2, PenPhase::Move, [260., 160.]), (3, PenPhase::Up, [260., 160.])] {
         let mut e = event(&lk, seq, phase, 1.);
         e.surface_position = surface_at(&lk, pt);
         lk.pen(e);
     }
+    assert!(lk.holding_input());
+    lk.renderer_mut().settling = false;
     let doc = lk.engine.document();
     let mut occ = doc.scene().occurrence(lk_layer).unwrap().clone();
     occ.locked = true;
     let edit = layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&doc.artwork.occurrences, lk_layer, Some(occ)).unwrap());
     lk.engine.apply_edit(edit).unwrap();
-    lk.renderer_mut().painting_unready = false;
     for f in 2..30 { lk.frame(f * 16_000_000, f * 16_000_000).unwrap(); }
     assert_eq!(lk.engine.document().scene().vector_layer(lk_layer).unwrap().path_count(), 0, "live lock check must still refuse queued vector line");
 }

@@ -2260,8 +2260,14 @@ fn provisional_display_keeps_pending_stroke_when_undo_stands_behind_held_selecti
         assert!(s1_id.is_some());
 
         invoke(&mut s, CommandId::SelectionBrush);
+        let mut first_sel_id = None;
         if hold_in_deferred {
-            s.renderer_mut().painting_unready = true;
+            s.pen(event(&s, 20, PenPhase::Down, 0.5));
+            s.pen(event(&s, 21, PenPhase::Up, 0.5));
+            s.frame(25_000_000, 25_000_000).unwrap();
+            first_sel_id = s.engine.backend().selection_updates.last().filter(|u| u.finish).map(|u| u.id);
+            assert!(first_sel_id.is_some());
+            invoke(&mut s, CommandId::SelectionEditing);
         }
         s.pen(event(&s, 3, PenPhase::Down, 0.5));
         s.pen(event(&s, 4, PenPhase::Move, 0.5));
@@ -2269,7 +2275,7 @@ fn provisional_display_keeps_pending_stroke_when_undo_stands_behind_held_selecti
         if hold_in_deferred {
             assert!(s.holding_input(), "Paint selection stroke must be held in deferred_edits");
         } else {
-            assert!(s.painted_selections.busy(), "Paint selection stroke must be active in painted_selections");
+            assert!(s.painted_selections.busy(), "Paint selection stroke must be active in painted_selections even with pending backing");
         }
 
         invoke(&mut s, CommandId::Undo);
@@ -2283,17 +2289,20 @@ fn provisional_display_keeps_pending_stroke_when_undo_stands_behind_held_selecti
             "hold_in_deferred={hold_in_deferred}: disabled Redo behind a waiting selection stroke must stay off"
         );
 
-        s.renderer_mut().painting_unready = false;
         s.renderer_mut().hold_captures = false;
         let mut now = 40_000_000u64;
+        let mut answered = 0u64;
         for _ in 0..20 {
             s.frame(now, now).unwrap();
             now += 16_000_000;
             if let Some(id) = s.engine.backend().selection_updates.last().filter(|u| u.finish).map(|u| u.id)
+                && id != answered
                 && s.engine.backend().selection_reply.is_none()
             {
+                answered = id;
+                let changed = Some(id) != first_sel_id;
                 s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
-                    changed: true,
+                    changed,
                     request_id: id,
                     pixels: std::sync::Arc::new(
                         layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff00_00ff]).unwrap(),
@@ -3261,14 +3270,15 @@ fn waiting_lasso_tap_keeps_next_pens_binding() {
         assert!(!s.edit_last_stroke.enabled);
         invoke(&mut s, CommandId::Lasso);
         s.frame(20_000_000, 20_000_000).unwrap();
-        s.renderer_mut().painting_unready = true;
+        s.renderer_mut().settling = true;
 
         s.pen(fixed_event(&s, 1, PenPhase::Down));
         s.pen(fixed_event(&s, 2, PenPhase::Up));
+        assert!(s.holding_input(), "pending backing holds Lasso tap");
         s.dispatch(UiAction::SelectBrush { id: preset }).unwrap();
         s.pen(fixed_event(&s, 10, PenPhase::Down));
 
-        s.renderer_mut().painting_unready = false;
+        s.renderer_mut().settling = false;
         s.frame(40_000_000, 40_000_000).unwrap();
         s.frame(60_000_000, 60_000_000).unwrap();
         assert_eq!(s.working_write(None, preset, false, None), WorkingWrite::Feeds);
@@ -5267,4 +5277,234 @@ fn queued_wash_uses_prepared_brush_and_down_load() {
     settle(&mut s);
     let cw = s.renderer_mut().recorded_dabs.clone();
     assert!(cw.len() >= 2 && (cw.last().unwrap().live.size_scale - 3.0).abs() < 0.05, "ClearWater widens 24 -> 72 (3x)");
+}
+
+#[test]
+fn first_paint_release_or_failure_keeps_order_before_queued_selection_and_return_clip() {
+    let custom_px: Arc<[u8]> = vec![205u8; 16 * 16].into();
+    let custom_id = layer_core::tip_masks::tip_identity(16, 16, &custom_px);
+    let custom_asset = layer_core::tip_masks::tip_asset_id(&custom_id);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+
+    for first_fails in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        s.renderer_mut().painting_unready = true;
+        pen_at(&mut s, 1, PenPhase::Down, [120., 120.]);
+        pen_at(&mut s, 2, PenPhase::Move, [180., 120.]);
+        pen_at(&mut s, 3, PenPhase::Up, [200., 120.]);
+        assert!(s.holding_input());
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        pen_at(&mut s, 10, PenPhase::Down, [120., 220.]);
+        pen_at(&mut s, 11, PenPhase::Move, [240., 220.]);
+        pen_at(&mut s, 12, PenPhase::Up, [280., 220.]);
+        assert!(s.engine.backend().selection_updates.is_empty(), "first_fails={first_fails}: selection waits behind first paint");
+
+        let notice_before = s.last_notice_id();
+        if first_fails {
+            s.renderer_mut().brush_unavailable = true;
+        } else {
+            s.renderer_mut().painting_unready = false;
+        }
+        s.frame(20_000_000, 20_000_000).unwrap();
+        s.frame(40_000_000, 40_000_000).unwrap();
+        if first_fails {
+            assert_eq!(s.engine.metrics().committed_strokes, 0, "failed first paint commits nothing");
+            assert_eq!(s.last_notice_id(), notice_before + 1, "failed first paint raised brush notice before selection stroke ran");
+        } else {
+            assert_eq!(s.engine.metrics().committed_strokes, 1, "released first paint commits first");
+            assert_eq!(s.last_notice_id(), notice_before);
+        }
+        assert!(s.engine.backend().selection_updates.iter().any(|u| u.finish), "first_fails={first_fails}: queued selection ran after first paint");
+        let finish_id = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).unwrap().id;
+        s.renderer_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: finish_id,
+            pixels: Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff00_00ff]).unwrap()),
+        });
+        s.frame(60_000_000, 60_000_000).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+
+        s.renderer_mut().brush_unavailable = false;
+        s.renderer_mut().painting_unready = true;
+        s.try_mutate_session(|m| {
+            m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(custom_asset.clone()))
+        }).unwrap();
+        invoke(&mut s, CommandId::Brush);
+        s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        s.renderer_mut().canvas_batches.clear();
+        let undo_before_return = s.engine.undo_len();
+        let strokes_before_return = s.engine.metrics().committed_strokes;
+
+        pen_at(&mut s, 20, PenPhase::Down, [120., 300.]);
+        pen_at(&mut s, 21, PenPhase::Move, [180., 300.]);
+        pen_at(&mut s, 22, PenPhase::Move, [240., 300.]);
+        pen_at(&mut s, 23, PenPhase::Up, [280., 300.]);
+        assert!(s.holding_input(), "first_fails={first_fails}: return stroke waits whole for its own inputs");
+        assert_eq!(s.engine.metrics().committed_strokes, strokes_before_return);
+
+        s.renderer_mut().painting_unready = false;
+        s.frame(80_000_000, 80_000_000).unwrap();
+        assert!(s.holding_input(), "first_fails={first_fails}: still waits for its custom tip");
+        s.tip_loaded(&custom_id, 16, 16, custom_px.clone()).unwrap();
+        settle(&mut s);
+        assert!(!s.holding_input() && s.deferred_edits.is_empty());
+        assert_eq!(s.engine.metrics().committed_strokes, strokes_before_return + 1, "one committed stroke on return");
+        assert_eq!(s.engine.undo_len(), undo_before_return + 1, "one changed commit");
+        let last = s.renderer_mut().canvas_batches.last().expect("return stroke batches");
+        assert!(last.1.selection.is_some(), "return stroke runs under the new clip");
+        assert_eq!(last.1.tip.primary_asset().map(|a| a.0.as_ref()), Some(custom_asset.as_str()));
+        let xs: Vec<f32> = s.renderer_mut().canvas_batches.iter().flat_map(|(_, _, d)| d.iter().map(|dab| dab.center.x)).collect();
+        assert!(xs.iter().any(|&x| x <= 140.) && xs.iter().any(|&x| x >= 260.), "whole stroke preserved: {xs:?}");
+    }
+
+    let mut notice_only = session(Platform::Gtk);
+    notice_only.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    notice_only.renderer_mut().painting_unready = true;
+    pen_at(&mut notice_only, 1, PenPhase::Down, [120., 120.]);
+    pen_at(&mut notice_only, 2, PenPhase::Up, [160., 120.]);
+    invoke(&mut notice_only, CommandId::SelectionBrush);
+    notice_only.renderer_mut().brush_unavailable = true;
+    notice_only.frame(20_000_000, 20_000_000).unwrap();
+    assert_eq!(notice_text(&notice_only), Some(notice_only.localization().text(MessageId::COMMON_BRUSH_UNAVAILABLE).as_ref()));
+    assert_eq!(notice_only.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Brush });
+}
+
+#[test]
+fn finger_borrowing_and_eraser_end_remaps_test_only_receiving_route_with_and_without_hover() {
+    use crate::session::tests::surface_at;
+    let touch_sample = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pt: [f32; 2], ms: u64| {
+        let time_ns = 1_000_000_000 + ms * 1_000_000;
+        let reply = s.input(pointer_input(id, phase, PointerKind::Touch, PointerButton::Primary, pt, time_ns)).unwrap();
+        if reply.paint {
+            let pphase = match phase { ContactPhase::Down => PenPhase::Down, ContactPhase::Move => PenPhase::Move, ContactPhase::Up => PenPhase::Up, ContactPhase::Cancel => PenPhase::Cancel };
+            let ev = PenEvent { device_id: 1000 + id, sequence: 0, timestamp_ns: time_ns, surface_position: layer_core::Point { x: pt[0], y: pt[1] }, tool: layer_engine::ToolKind::Finger, phase: pphase, ..event(s, 0, pphase, 1.) };
+            s.pen(ev);
+        }
+    };
+    let mut borrow_out = session(Platform::Gtk);
+    borrow_out.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    borrow_out.state.settings.finger_drawing = FingerDrawing::Lasso;
+    borrow_out.renderer_mut().painting_unready = true;
+    borrow_out.renderer_mut().brush_unavailable = true;
+    let p0 = surface_at(&borrow_out, [120., 120.]);
+    let p1 = surface_at(&borrow_out, [240., 120.]);
+    let p2 = surface_at(&borrow_out, [180., 240.]);
+    for (phase, pos, t) in [(ContactPhase::Down, p0, 10), (ContactPhase::Move, p1, 20), (ContactPhase::Move, p2, 30), (ContactPhase::Up, p2, 40)] {
+        touch_sample(&mut borrow_out, 1, phase, [pos.x, pos.y], t);
+    }
+    borrow_out.frame(50_000_000, 50_000_000).unwrap();
+    assert!(!borrow_out.holding_input() && borrow_out.state.notice.is_none());
+    assert!(borrow_out.engine.document().working.selection.is_some(), "borrowed finger Lasso acted despite cold/failed Wash");
+    assert_eq!(borrow_out.state.brush.preset, DefaultBrushPreset::WatercolorWash as u32, "outgoing Wash restored on lift");
+
+    let mut borrow_in = session(Platform::Gtk);
+    invoke(&mut borrow_in, CommandId::SelectionBrush);
+    borrow_in.state.settings.finger_drawing = FingerDrawing::Eraser;
+    borrow_in.renderer_mut().painting_unready = true;
+    let p0 = surface_at(&borrow_in, [120., 120.]);
+    let p1 = surface_at(&borrow_in, [220., 120.]);
+    touch_sample(&mut borrow_in, 2, ContactPhase::Down, [p0.x, p0.y], 10);
+    touch_sample(&mut borrow_in, 2, ContactPhase::Move, [p1.x, p1.y], 20);
+    touch_sample(&mut borrow_in, 2, ContactPhase::Up, [p1.x, p1.y], 30);
+    assert!(borrow_in.holding_input(), "borrowed finger Eraser waits on its own shaders");
+    borrow_in.renderer_mut().painting_unready = false;
+    settle(&mut borrow_in);
+    assert_eq!(borrow_in.engine.metrics().committed_strokes, 1);
+    assert_eq!(borrow_in.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Brush }, "SelectionBrush restored after borrowed Eraser");
+
+    for with_hover in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::SelectionBrush), erase: false };
+        s.renderer_mut().painting_unready = true;
+        s.renderer_mut().brush_unavailable = true;
+        let eraser_evt = |s: &UiSession<Recorder>, seq, phase, pt| PenEvent {
+            tool: layer_engine::ToolKind::Eraser,
+            surface_position: surface_at(s, pt),
+            ..event(s, seq, phase, 0.8)
+        };
+        if with_hover {
+            s.cursor_input(Some(eraser_evt(&s, 1, PenPhase::Hover, [120., 220.])));
+        }
+        s.pen(eraser_evt(&s, 2, PenPhase::Down, [120., 220.]));
+        s.pen(eraser_evt(&s, 3, PenPhase::Move, [200., 220.]));
+        s.pen(eraser_evt(&s, 4, PenPhase::Up, [220., 220.]));
+        s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(!s.holding_input() && s.state.notice.is_none(), "with_hover={with_hover}: eraser end mapped to SelectionBrush never tests outgoing Wash");
+        let id = s.engine.backend().selection_updates.iter().rev().find(|u| u.finish).unwrap().id;
+        s.renderer_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: id,
+            pixels: Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff00_00ff]).unwrap()),
+        });
+        s.frame(40_000_000, 40_000_000).unwrap();
+        assert!(s.engine.document().working.selection.is_some());
+
+        if with_hover {
+            s.cursor_input(Some(PenEvent { surface_position: surface_at(&s, [120., 260.]), ..event(&s, 9, PenPhase::Hover, 0.0) }));
+        }
+        pen_at(&mut s, 10, PenPhase::Down, [120., 260.]);
+        pen_at(&mut s, 11, PenPhase::Up, [140., 260.]);
+        assert_eq!(notice_text(&s), Some(s.localization().text(MessageId::COMMON_BRUSH_UNAVAILABLE).as_ref()), "with_hover={with_hover}: tip return tests incoming Wash");
+
+        let mut rev = session(Platform::Gtk);
+        invoke(&mut rev, CommandId::SelectionBrush);
+        rev.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+        rev.renderer_mut().painting_unready = true;
+        if with_hover {
+            rev.cursor_input(Some(eraser_evt(&rev, 1, PenPhase::Hover, [120., 220.])));
+        }
+        rev.pen(eraser_evt(&rev, 2, PenPhase::Down, [120., 220.]));
+        rev.pen(eraser_evt(&rev, 3, PenPhase::Up, [160., 220.]));
+        assert!(rev.holding_input(), "with_hover={with_hover}: eraser end mapped to cold Eraser waits for Eraser");
+        rev.renderer_mut().brush_unavailable = true;
+        rev.frame(20_000_000, 20_000_000).unwrap();
+        assert!(!rev.holding_input());
+        assert_eq!(notice_text(&rev), Some(rev.localization().text(MessageId::COMMON_BRUSH_UNAVAILABLE).as_ref()));
+        rev.state.notice = None;
+        if with_hover {
+            rev.cursor_input(Some(PenEvent { surface_position: surface_at(&rev, [120., 260.]), ..event(&rev, 9, PenPhase::Hover, 0.0) }));
+        }
+        pen_at(&mut rev, 10, PenPhase::Down, [120., 260.]);
+        pen_at(&mut rev, 11, PenPhase::Move, [200., 260.]);
+        pen_at(&mut rev, 12, PenPhase::Up, [220., 260.]);
+        rev.frame(40_000_000, 40_000_000).unwrap();
+        assert!(!rev.holding_input() && rev.state.notice.is_none(), "with_hover={with_hover}: returning to SelectionBrush never tests outgoing failed Eraser");
+        assert!(rev.engine.backend().selection_updates.iter().any(|u| u.finish));
+    }
+}
+
+#[test]
+fn gpen_pooling_cutoff_at_2048_and_2049_px() {
+    for (diameter, expect_pooled) in [(2048.0_f32, false), (2049.0_f32, true)] {
+        let mut s = session(Platform::Gtk);
+        s.renderer_mut().tiled_sources = true;
+        s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: diameter }).unwrap();
+        settle(&mut s);
+        s.renderer_mut().canvas_batches.clear();
+        pen_at(&mut s, 1, PenPhase::Down, [300., 300.]);
+        pen_at(&mut s, 2, PenPhase::Move, [340., 300.]);
+        pen_at(&mut s, 3, PenPhase::Up, [340., 300.]);
+        settle(&mut s);
+        let style = &s.renderer_mut().canvas_batches.first().expect("stroke batch").1;
+        assert_eq!(style.pooled_contact, expect_pooled, "artwork G-Pen at {diameter} px");
+    }
+
+    let mut mask_s = session(Platform::Gtk);
+    mask_s.renderer_mut().tiled_sources = true;
+    mask_s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    mask_s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 }).unwrap();
+    mask_s.dispatch(UiAction::SetBrushSize { value: 2049.0 }).unwrap();
+    let occ = mask_s.engine.document().working.occurrence.unwrap();
+    layer(&mut mask_s, LayerAction::AddMask { id: occurrence_token(occ), replace: false });
+    settle(&mut mask_s);
+    mask_s.renderer_mut().canvas_batches.clear();
+    pen_at(&mut mask_s, 1, PenPhase::Down, [300., 300.]);
+    pen_at(&mut mask_s, 2, PenPhase::Up, [320., 300.]);
+    settle(&mut mask_s);
+    assert!(!mask_s.renderer_mut().canvas_batches.first().expect("mask batch").1.pooled_contact, "layer mask never pools at 2049 px");
 }

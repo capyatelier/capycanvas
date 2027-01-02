@@ -1877,7 +1877,6 @@ fn transform_controls_do_not_overtake_an_earlier_held_contact() {
     invoke(&mut s, CommandId::ScaleRotate);
     let checkpoint = s.engine.checkpoint();
     s.renderer_mut().settling = true;
-    s.renderer_mut().painting_unready = true;
     let position = layer_core::Affine(s.state.camera.view().document_to_surface).map(Point { x: 200., y: 200. });
     for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Up)] {
         let mut input = event(&s, sequence, phase, 0.5); input.surface_position = position;
@@ -1890,7 +1889,6 @@ fn transform_controls_do_not_overtake_an_earlier_held_contact() {
     assert!(s.command(CommandId::TransformFree).selected);
     assert_eq!(s.deferred_edits.len(), 3);
     s.renderer_mut().settling = false;
-    s.renderer_mut().painting_unready = false;
     for frame in 4..8 { s.frame(frame * 10_000_000, frame * 10_000_000).unwrap(); }
     assert!(!s.holding_input() && s.deferred_edits.is_empty());
     assert!(s.command(CommandId::TransformWarp).selected, "{}; mode={:?}, contact={}", s.rendering_diagnostics(), s.transform_mode(), s.pen_contact);

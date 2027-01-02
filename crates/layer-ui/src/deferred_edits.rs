@@ -39,10 +39,11 @@ pub(super) struct CapturedPenStart {
     pub(super) resolved: Option<layer_engine::ContactSettings>,
 }
 impl CapturedPenStart {
+    fn needs_color(&self) -> bool { self.brush.as_ref().is_none_or(|b| b.canvas_tool == LayerCanvasTool::Paint && !b.selection_mask) }
     fn blocked_by(&self, deps: control_offers::StartDeps) -> bool {
         self.resolved.is_none()
             && ((self.brush.is_none() && deps.overlaps(START_BRUSH))
-                || (self.color.is_none() && deps.overlaps(control_offers::StartDeps::COLOR))
+                || (self.needs_color() && self.color.is_none() && deps.overlaps(control_offers::StartDeps::COLOR))
                 || (self.guide.is_none() && deps.overlaps(START_GUIDE))
                 || (self.source.is_none() && deps.overlaps(START_SOURCE)))
     }
@@ -693,6 +694,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut deps = S::NONE;
         if let Some(event) = event {
             if self.finger_tool_pending(event) { deps = deps.union(S::DESTINATION).union(S::BRUSH).union(S::SOURCE); }
+            if self.eraser_end_changes_tool(event) { deps = deps.union(S::ALL); }
             for edit in self.deferred_edits.iter().filter(|e| !self.deferred_edit_retired(e)) {
                 if let EditInput::Action(action) = &edit.input { self.queued_action_start_deps(action, edit.places, false, &mut deps); }
             }
@@ -734,14 +736,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn build_contact_settings(
-        &mut self, brush_start: &CapturedBrushStart, color: &ColorState, guide: GuideStart, source: SourceStart,
+        &mut self, brush_start: &CapturedBrushStart, color: Option<&ColorState>, guide: GuideStart, source: SourceStart, raster: bool,
     ) -> layer_engine::ContactSettings {
         let mut settings = brush_start.base_settings.clone();
         settings.set_guide(guide);
         settings.set_source(source);
-        if brush_start.canvas_tool == LayerCanvasTool::Paint && !brush_start.selection_mask {
+        if brush_start.canvas_tool == LayerCanvasTool::Paint && !brush_start.selection_mask && let Some(color) = color {
             let mut brush = brush_start.brush.clone();
-            let apply = self.prepare_brush_tips(&mut brush, false).and_then(|()| {
+            let apply = (if raster { self.prepare_brush_tips(&mut brush, false) } else { Ok(()) }).and_then(|()| {
                 brush.diameter = brush.resolved_diameter();
                 let tool = stroke_paint(brush_start.brush_tool, color, self.engine.document().composition().color.space, &mut brush)?;
                 let (paint, meta) = if tools::is_retouching(brush_start.brush_tool) { (None, None) } else {
@@ -755,6 +757,29 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         settings
     }
+    pub(super) fn request_and_resolve_pen_start(&mut self, event: &PenEvent, captured: &mut CapturedPenStart, had_raster: bool) {
+        let raster = captured.brush.is_some() && self.captured_route(event, Some(captured)) == Some(PenRoute::Paint(ruler_choosing::RechooseTarget::Paint));
+        if !had_raster && raster && let Some(bs) = &captured.brush { self.request_brush_assets(&bs.brush); }
+        if captured.resolved.is_some() || self.contact_assets_status(event, Some(captured)).0 { return; }
+        let (Some(b), Some(g), Some(src)) = (&captured.brush, captured.guide, captured.source) else { return; };
+        if captured.needs_color() && captured.color.is_none() { return; }
+        captured.resolved = Some(self.build_contact_settings(b, captured.color.as_ref(), g, src, raster));
+    }
+    fn settle_front_eraser_end(&mut self, event: &PenEvent, start: Option<&mut CapturedPenStart>, keep_restores: bool) -> bool {
+        if !starts_contact(event) || self.engine.live_edit_settle_pending() || self.finger_tool_waits(event)
+            || (!self.pen_contact && self.paint_contact_busy()) || !self.eraser_end_changes_tool(event)
+        { return false; }
+        let target = self.state.settings.eraser_end.tool.filter(|_| event.tool == layer_engine::ToolKind::Eraser)
+            .map(|command| UiAction::Invoke { command })
+            .or_else(|| self.interaction.holds.iter().rev().find(|(t, _)| t != held_actions::ERASER_END).map(|(_, a)| a.clone()));
+        let mut restores = keep_restores.then(|| std::mem::take(&mut self.interaction.restores));
+        let changed = self.holds_ready(target.as_ref(), false, false) && self.settle_eraser_end_with(&mut { *event }, start);
+        if let Some(mut r) = restores.take() { r.append(&mut self.interaction.restores); self.interaction.restores = r; }
+        changed
+    }
+    fn eraser_end_waits(&self, event: &PenEvent) -> bool {
+        !self.pen_contact && self.paint_contact_busy() && self.eraser_end_changes_tool(event)
+    }
     fn fill_pen_start(
         &mut self, captured: &mut CapturedPenStart, event: &PenEvent,
         pressure: &layer_engine::PressureCurve, tilt: &layer_engine::TiltCurve, include_deferred: bool,
@@ -763,10 +788,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if captured.resolved.is_some() { return; }
         let mut deps = self.queued_start_deps(include_deferred.then_some(event));
         if !include_deferred && self.finger_tool_pending(event) { deps = deps.union(S::DESTINATION); }
+        if !include_deferred && self.eraser_end_waits(event) { deps = deps.union(S::ALL); }
+        let had_raster = captured.brush.is_some() && self.captured_route(event, Some(captured)) == Some(PenRoute::Paint(ruler_choosing::RechooseTarget::Paint));
         if captured.brush.is_none() && !deps.overlaps(START_BRUSH) {
-            let bs = self.capture_brush_start(event, pressure, tilt, captured.frozen_field);
-            if bs.canvas_tool == LayerCanvasTool::Paint && !bs.selection_mask { self.request_brush_assets(&bs.brush); }
-            captured.brush = Some(bs);
+            captured.brush = Some(self.capture_brush_start(event, pressure, tilt, captured.frozen_field));
         } else if captured.brush.is_none() && captured.frozen_field.is_none()
             && !deps.overlaps(S::DESTINATION) && !deps.overlaps(S::SIZE)
             && let Some(field) = selection_ink_field(self.layer_interaction.tool, self.selection_masks.target().is_some())
@@ -800,11 +825,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if captured.color.is_none() && !deps.overlaps(S::COLOR) { captured.color = Some(self.state.colors.clone()); }
         if captured.guide.is_none() && !deps.overlaps(START_GUIDE) { captured.guide = Some(self.engine.contact_settings_ref().guide()); }
         if captured.source.is_none() && !deps.overlaps(START_SOURCE) { captured.source = Some(self.engine.contact_settings_ref().source()); }
-        if !self.contact_assets_status(event, Some(captured)).0
-            && let (Some(b), Some(c), Some(g), Some(src)) = (&captured.brush, &captured.color, captured.guide, captured.source)
-        {
-            captured.resolved = Some(self.build_contact_settings(b, c, g, src));
-        }
+        self.request_and_resolve_pen_start(event, captured, had_raster);
     }
     fn capture_pen_start(&mut self, event: &PenEvent) -> CapturedPenStart {
         let mut captured = CapturedPenStart::default();
@@ -1280,14 +1301,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.discarded_contacts.push(event.device_id);
             return;
         }
-        if self.deferred_edits.is_empty() { self.finger_tool_begin(&event); }
+        if self.deferred_edits.is_empty() { self.finger_tool_begin(&event); self.settle_front_eraser_end(&event, None, false); }
         let starts = starts_contact(&event);
         let immediate = starts && self.deferred_edits.is_empty() && self.queued_brush_inputs().next().is_none()
             && !self.finger_tool_pending(&event) && !self.has_held_edit();
         let mut start = (starts && !immediate).then(|| Box::new(self.capture_pen_start(&event)));
-        if starts && let Some(message) = self.contact_failure_for(&event, start.as_deref())
-            .filter(|m| self.deferred_edits.is_empty() || *m == MessageId::COMMON_BRUSH_UNAVAILABLE)
-        {
+        if starts && self.deferred_edits.is_empty() && let Some(message) = self.contact_failure_for(&event, start.as_deref()) {
             self.discarded_contacts.push(event.device_id);
             self.raise_message_notice(message);
             return;
@@ -1403,7 +1422,31 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_assets_pending(&self, second_tip: bool) -> bool {
         self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_assets_pending(second_tip)
     }
+    fn captured_route(&self, event: &PenEvent, start: Option<&CapturedPenStart>) -> Option<PenRoute> {
+        use ruler_choosing::RechooseTarget as T;
+        if self.finger_tool_pending(event) || self.eraser_end_waits(event) { return None; }
+        let mapped = PenEvent { tool: self.eraser_end_tool(event), ..*event };
+        let Some(start) = start else { return Some(self.pen_route(&mapped, None)); };
+        if let Some(down) = start.resolved.as_ref() { return Some(self.pen_route(&mapped, Some(down))); }
+        let bs = start.brush.as_ref()?;
+        let route = self.pen_route(&mapped, None);
+        if !matches!(route, PenRoute::Paint(_)) || bs.canvas_tool != LayerCanvasTool::Paint || bs.selection_mask { return Some(route); }
+        let vector = self.editing_vector_layer().is_some();
+        let target = self.rechoose_target(&mapped).unwrap_or_else(|| {
+            if self.vector_lines.erasing() || (vector && (self.erasing_event(&mapped) || bs.brush_tool == Tool::Eraser || start.color.as_ref().is_some_and(ColorState::transparent))) { T::VectorErase(self.state.settings.vector_eraser) }
+            else if self.vector_lines.active() || (vector && bs.brush.draws_vector_lines()) { T::VectorLine }
+            else { T::Paint }
+        });
+        (!(matches!(target, T::Paint) && vector && start.color.is_none())).then_some(PenRoute::Paint(target))
+    }
+    fn route_waits_for_brush(&self, route: PenRoute) -> bool {
+        matches!(route, PenRoute::Paint(ruler_choosing::RechooseTarget::Paint))
+            || (route == PenRoute::SelectionBrush
+                && paints_selection_mask(self.layer_interaction.tool, self.selection_masks.target().is_some())
+                && self.mask_brush_reason().is_none())
+    }
     fn contact_assets_status(&self, event: &PenEvent, start: Option<&CapturedPenStart>) -> (bool, bool) {
+        if !self.captured_route(event, start).is_some_and(|r| self.route_waits_for_brush(r)) { return (false, false); }
         let Some(start) = start else {
             let second = self.paints_second_tip(self.contact_stroke_tool(event));
             return (self.brush_assets_pending(second), self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_assets_failed(second));
@@ -1440,7 +1483,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn front_contact_assets_pending(&self) -> bool { self.front_waiting_asset_contact().is_some() }
     fn contact_failure_for(&self, event: &PenEvent, start: Option<&CapturedPenStart>) -> Option<MessageId> {
-        if self.finger_tool_pending(event) || start.is_some_and(|s| s.brush.is_none()) { return None; }
+        let route = self.captured_route(event, start)?;
+        if !self.route_waits_for_brush(route) { return None; }
         let engine = &self.engine;
         if engine.backend().brush_unavailable(engine.document(), self.brush_for_check(start), engine.transform_preview().is_some()) {
             Some(MessageId::COMMON_BRUSH_UNAVAILABLE)
@@ -1488,8 +1532,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn contact_paint_ready_for(&self, event: &PenEvent, start: Option<&CapturedPenStart>) -> bool {
         !self.engine.live_edit_settle_pending() && !self.finger_tool_waits(event) && !self.contact_assets_status(event, start).0
-            && !(!self.pen_contact && self.paint_contact_busy() && self.eraser_end_changes_tool(event))
-            && self.engine.backend().paint_ready(self.engine.document(), self.brush_for_check(start), self.engine.transform_preview().is_some())
+            && self.captured_route(event, start).is_some_and(|r| !self.route_waits_for_brush(r)
+                || self.engine.backend().paint_ready(self.engine.document(), self.brush_for_check(start), self.engine.transform_preview().is_some()))
     }
     pub(super) fn brush_unavailable(&self) -> bool {
         let engine = &self.engine;
@@ -1498,7 +1542,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn contact_waits_for_brush_images(&self, id: u64) -> bool {
         let Some(index) = self.held_contact(id) else { return false; };
         match &self.deferred_edits[index].input {
-            EditInput::Pen { event, start, .. } => self.contact_assets_status(event, start.as_deref()).0,
+            EditInput::Pen { event, start, .. } => self.captured_route(event, start.as_deref()).is_none() || self.contact_assets_status(event, start.as_deref()).0,
             EditInput::Action(_) => false,
         }
     }
@@ -2134,17 +2178,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.settle_finger_tool(); changed |= self.finish_finger_tool();
                 if self.finger_tool_releasing() { break; }
             }
-            if let EditInput::Pen { event, .. } = &edit.input { self.finger_tool_begin(event); }
+            let mut recaptured = false;
+            if let EditInput::Pen { event, start, .. } = &mut edit.input {
+                let event = *event;
+                self.finger_tool_begin(&event);
+                recaptured = self.settle_front_eraser_end(&event, start.as_deref_mut(), true);
+            }
             if let EditInput::Pen { event, pressure, tilt, start, .. } = &mut edit.input
                 && starts_contact(event)
                 && let Some(captured) = start.as_deref_mut()
-                && captured.resolved.is_none()
+                && (recaptured || captured.resolved.is_none())
             {
                 let (event, pressure, tilt) = (*event, pressure.clone(), tilt.clone());
                 let had = (captured.brush.is_some(), captured.color.is_some(), captured.frozen_field.is_some(), captured.resolved.is_some());
                 self.fill_pen_start(captured, &event, &pressure, &tilt, false);
-                if had != (captured.brush.is_some(), captured.color.is_some(), captured.frozen_field.is_some(), captured.resolved.is_some()) { self.bind_press_at_down(&event, Some(captured), true); }
-                if !had.0 && captured.brush.is_some() && self.contact_assets_status(&event, Some(captured)).0
+                if recaptured || had != (captured.brush.is_some(), captured.color.is_some(), captured.frozen_field.is_some(), captured.resolved.is_some()) { self.bind_press_at_down(&event, Some(captured), true); }
+                if self.contact_assets_status(&event, Some(captured)).0
                     && self.papers.held_asset_wait.is_none_or(|(key, _)| key != contact_key(&event))
                 {
                     self.papers.held_asset_wait = self.frame_clock.map(|(now, _)| (contact_key(&event), now));

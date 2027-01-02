@@ -749,4 +749,60 @@ mod selection_tools_checks {
             "command search offers the command"
         );
     }
+
+    #[test]
+    fn polygon_selection_accepts_eraser_end_corner_and_closes() {
+        let mut s = session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+        s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Polygon } }).unwrap();
+        let mut seq = 1u64;
+        let mut tap = |s: &mut UiSession<Recorder>, tool: layer_engine::ToolKind, pos: [f32; 2]| {
+            for phase in [PenPhase::Down, PenPhase::Up] {
+                let mut e = event(s, seq, phase, 0.8);
+                seq += 1;
+                e.tool = tool;
+                e.surface_position = Point { x: pos[0], y: pos[1] };
+                s.pen(e);
+            }
+        };
+        tap(&mut s, layer_engine::ToolKind::Pen, [40., 40.]);
+        assert!(!s.holding_input() && s.layer_interaction.path.len() == 1);
+        tap(&mut s, layer_engine::ToolKind::Eraser, [140., 40.]);
+        assert!(!s.holding_input() && s.layer_interaction.path.len() == 2, "eraser end corner must not block polygon");
+        tap(&mut s, layer_engine::ToolKind::Pen, [140., 140.]);
+        assert!(!s.holding_input() && s.layer_interaction.path.len() == 3, "tip corner after eraser end must not queue");
+        tap(&mut s, layer_engine::ToolKind::Pen, [40., 40.]);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(!s.holding_input() && s.layer_interaction.path.is_empty());
+        assert!(s.engine.document().working.selection.is_some(), "polygon closed cleanly into selection");
+    }
+
+    #[test]
+    fn captured_polygon_eraser_end_corner_delivers_after_color_contact_release() {
+        let mut s = session(Platform::Gtk);
+        s.frame(1, 1).unwrap();
+        s.state.settings.eraser_end = crate::EraserEnd { tool: Some(CommandId::Eraser), erase: true };
+        s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Selection { kind: SelectionTool::Polygon } }).unwrap();
+        let mut seq = 1u64;
+        let mut tap = |s: &mut UiSession<Recorder>, tool: layer_engine::ToolKind, pos: [f32; 2]| {
+            for phase in [PenPhase::Down, PenPhase::Up] {
+                let mut e = event(s, seq, phase, 0.8);
+                seq += 1;
+                e.tool = tool;
+                e.surface_position = Point { x: pos[0], y: pos[1] };
+                s.pen(e);
+            }
+        };
+        tap(&mut s, layer_engine::ToolKind::Pen, [40., 40.]);
+        assert!(!s.holding_input() && s.layer_interaction.path.len() == 1);
+        s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+        tap(&mut s, layer_engine::ToolKind::Eraser, [140., 40.]);
+        s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+        tap(&mut s, layer_engine::ToolKind::Pen, [140., 140.]);
+        tap(&mut s, layer_engine::ToolKind::Pen, [40., 40.]);
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(!s.holding_input() && s.layer_interaction.path.is_empty(), "captured eraser-end corner must not stay held");
+        assert!(s.engine.document().working.selection.is_some(), "polygon closed cleanly into selection");
+    }
 }

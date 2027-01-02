@@ -2373,21 +2373,34 @@ mod painted_selection_checks {
 
     #[test]
     fn escape_cancels_first_held_snap_stroke_while_down_and_after_lift() {
+        use crate::{BrushLibraryAction, LibraryKey};
         for lifted in [false, true] {
             let mut s = snapping_session();
             let mut tick = 2;
-            s.engine.backend_mut().painting_unready = true;
+            s.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+            invoke(&mut s, CommandId::Brush);
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+            invoke(&mut s, CommandId::SelectionBrush);
             send(&mut s, PenPhase::Down, 100.);
             send(&mut s, PenPhase::Move, 120.);
             if lifted {
                 send(&mut s, PenPhase::Up, 120.);
             }
-            assert!(s.holding_input(), "lifted={lifted}: first Snap contact must be held while unready");
+            assert!(s.holding_input(), "lifted={lifted}: first Snap contact must be held behind queued rename and tool switch");
             escape(&mut s);
             if !lifted {
                 send(&mut s, PenPhase::Up, 120.);
             }
-            s.engine.backend_mut().painting_unready = false;
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
             for _ in 0..4 {
                 tick += 1;
                 s.frame(tick, tick).unwrap();
@@ -2826,10 +2839,29 @@ mod painted_selection_checks {
 
     #[test]
     fn snap_selection_keeps_dabs_and_path_aligned_when_view_moves_during_stroke() {
+        use crate::{BrushLibraryAction, LibraryKey};
         let pen_surface = |s: &mut UiSession<Recorder>, sequence: u64, phase: PenPhase, p: [f32; 2]| {
             let mut e = event(s, sequence, phase, 1.);
             e.surface_position = Point { x: p[0], y: p[1] };
             s.pen(e);
+        };
+        let hold_snap = |s: &mut UiSession<Recorder>| {
+            s.configure_workspace_manager(ManagedWorkspace {
+                id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+            }).unwrap();
+            invoke(s, CommandId::Brush);
+            s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+            invoke(s, CommandId::SelectionBrush);
+        };
+        let release_snap = |s: &mut UiSession<Recorder>| {
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
         };
         for held in [false, true] {
             let mut s = snapping_session();
@@ -2837,10 +2869,11 @@ mod painted_selection_checks {
             invoke(&mut s, CommandId::ActualPixels);
             s.frame(1, 1).unwrap();
             if held {
-                s.renderer_mut().painting_unready = true;
+                hold_snap(&mut s);
             }
             let down_pos = [300., 300.];
             pen_surface(&mut s, 1, PenPhase::Down, down_pos);
+            assert_eq!(s.holding_input(), held, "held={held}: Snap Down holds only behind real prior work");
             let down_doc = s.state.camera.input_transform().map(Point { x: down_pos[0], y: down_pos[1] });
 
             s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
@@ -2853,7 +2886,9 @@ mod painted_selection_checks {
             pen_surface(&mut s, 2, PenPhase::Move, [420., 320.]);
             pen_surface(&mut s, 3, PenPhase::Up, up_pos);
 
-            s.renderer_mut().painting_unready = false;
+            if held {
+                release_snap(&mut s);
+            }
             s.frame(3, 3).unwrap();
             let last_dab = s.engine.backend().selection_updates.last()
                 .and_then(|u| u.dabs.last())
@@ -2883,7 +2918,7 @@ mod painted_selection_checks {
         panned.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
         invoke(&mut panned, CommandId::ActualPixels);
         panned.frame(1, 1).unwrap();
-        panned.renderer_mut().painting_unready = true;
+        hold_snap(&mut panned);
         let drawn_camera = panned.state.camera.clone();
         pen_surface(&mut panned, 1, PenPhase::Down, [300., 300.]);
         pen_surface(&mut panned, 2, PenPhase::Move, [360., 320.]);
@@ -2899,7 +2934,7 @@ mod painted_selection_checks {
         let expected_end = drawn_camera.input_transform().map(Point { x: 360., y: 320. });
         let shifted_end = panned.state.camera.input_transform().map(Point { x: 360., y: 320. });
         assert!((shifted_end.x - expected_end.x).hypot(shifted_end.y - expected_end.y) > 100.0);
-        panned.renderer_mut().painting_unready = false;
+        release_snap(&mut panned);
         let mut tick = 2;
         panned.frame(tick, tick).unwrap();
         let dabs = &panned.engine.backend().selection_updates.last().expect("selection update").dabs;
@@ -3216,32 +3251,99 @@ mod painted_selection_checks {
 
     #[test]
     fn selection_brush_held_size_with_wet_engine_brush_finishes_without_blocking_pen() {
-        let mut s = session(Platform::Gtk);
-        s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
-        let loaded = s.engine.brush().clone();
-        s.engine.backend_mut().ready_brush = Some(loaded);
-        invoke(&mut s, CommandId::SelectionBrush);
-        s.dispatch(UiAction::ToolSettingContact {
-            id: "selection_brush_size".into(),
-            phase: ContactPhase::Down,
-            value: Some(30.),
-            gesture_id: 7,
-        }).unwrap();
-        pen_at(&mut s, 1, PenPhase::Down, [120., 220.]);
-        pen_at(&mut s, 2, PenPhase::Move, [200., 220.]);
-        pen_at(&mut s, 3, PenPhase::Up, [240., 220.]);
-        s.dispatch(UiAction::ToolSettingContact {
-            id: "selection_brush_size".into(),
-            phase: ContactPhase::Up,
-            value: None,
-            gesture_id: 7,
-        }).unwrap();
-        s.frame(2, 2).unwrap();
-        assert!(s.deferred_edits.is_empty(), "held slider must not leave pen blocked in queue");
-        assert!(s.engine.backend().selection_updates.iter().any(|u| u.finish), "selection stroke must finish");
-        reply(&mut s, 0x0000_00ff);
-        s.frame(3, 3).unwrap();
-        assert!(s.engine.document().working.selection.is_some());
+        use crate::{BrushLibraryAction, LibraryKey};
+        let answer_rename = |s: &mut UiSession<Recorder>| {
+            let op = s.state.requests.iter().rev().find_map(|r| match &r.kind {
+                HostRequestKind::Workspace { command: crate::WorkspaceCommand::BrushLibraryOp { op } } => Some(op.clone()),
+                _ => None,
+            }).unwrap();
+            let loc = s.localization().clone();
+            let receipt = op.apply(&mut s.tools.snapshot(), &mut s.state.tool_slots.clone(), &loc).unwrap();
+            s.apply_accepted_brush_op(None, None, receipt).unwrap();
+        };
+        for (with_size, behind_rename) in [(false, false), (true, false), (true, true)] {
+            for fail_wash in [false, true] {
+                let tag = format!("with_size={with_size} behind_rename={behind_rename} fail_wash={fail_wash}");
+                let mut s = session(Platform::Gtk);
+                s.selection_tools.options.brush.pressure_size = false;
+                s.selection_tools.options.brush.size = 32.;
+                s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+                s.engine.backend_mut().painting_unready = true;
+                if behind_rename {
+                    s.configure_workspace_manager(ManagedWorkspace {
+                        id: "test".into(), name: "Painting".into(), baseline: durable_layout(&s.state.workspace.layout),
+                        switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
+                    }).unwrap();
+                    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RenameLibrary { library: LibraryKey::Main, name: "Desk".into() } }).unwrap();
+                }
+                invoke(&mut s, CommandId::SelectionBrush);
+                if with_size && !behind_rename {
+                    s.dispatch(UiAction::ToolSettingContact {
+                        id: "selection_brush_size".into(),
+                        phase: ContactPhase::Down,
+                        value: Some(32.),
+                        gesture_id: 7,
+                    }).unwrap();
+                }
+                pen_at(&mut s, 1, PenPhase::Down, [120., 220.]);
+                pen_at(&mut s, 2, PenPhase::Move, [180., 220.]);
+                assert_eq!(s.holding_input(), behind_rename, "{tag}: direct selection starts while Wash is cold");
+                s.frame(10_000_000, 10_000_000).unwrap();
+                if fail_wash {
+                    s.engine.backend_mut().brush_unavailable = true;
+                    s.frame(20_000_000, 20_000_000).unwrap();
+                }
+                assert!(s.state.notice.is_none(), "{tag}: cold/failed Wash must not raise notice");
+                assert!(s.brush_asset_hold_deadline().is_none(), "{tag}: no brush asset deadline");
+                if with_size {
+                    s.dispatch(UiAction::ToolSettingContact {
+                        id: "selection_brush_size".into(),
+                        phase: if behind_rename { ContactPhase::Down } else { ContactPhase::Move },
+                        value: Some(116.),
+                        gesture_id: 7,
+                    }).unwrap();
+                }
+                pen_at(&mut s, 3, PenPhase::Move, [240., 220.]);
+                pen_at(&mut s, 4, PenPhase::Up, [280., 220.]);
+                if with_size {
+                    s.dispatch(UiAction::ToolSettingContact {
+                        id: "selection_brush_size".into(),
+                        phase: ContactPhase::Up,
+                        value: Some(116.),
+                        gesture_id: 7,
+                    }).unwrap();
+                }
+                if behind_rename {
+                    answer_rename(&mut s);
+                }
+                s.frame(30_000_000, 30_000_000).unwrap();
+                s.frame(40_000_000, 40_000_000).unwrap();
+                assert!(s.deferred_edits.is_empty(), "{tag}: pen must not remain blocked in queue");
+                assert!(s.state.notice.is_none(), "{tag}: no brush refusal notice");
+                assert!(s.engine.backend().recorded_dabs.is_empty(), "{tag}: no artwork dabs");
+                let finishes: Vec<_> = s.engine.backend().selection_updates.iter().filter(|u| u.finish).collect();
+                assert_eq!(finishes.len(), 1, "{tag}: exactly one finish update");
+                let dabs: Vec<_> = s.engine.backend().selection_updates.iter().flat_map(|u| u.dabs.iter().copied()).collect();
+                assert!(dabs.iter().any(|d| (d.radii[0] - 16.).abs() < 0.5), "{tag}: opening width 32");
+                if with_size {
+                    assert!(dabs.iter().any(|d| (d.radii[0] - 58.).abs() < 0.5), "{tag}: live width 116");
+                } else {
+                    assert!(dabs.iter().all(|d| (d.radii[0] - 16.).abs() < 0.5), "{tag}: constant width 32");
+                }
+                reply(&mut s, 0x0000_00ff);
+                s.frame(50_000_000, 50_000_000).unwrap();
+                assert!(s.engine.document().working.selection.is_some(), "{tag}: selection committed");
+                if behind_rename && s.library_step(false).is_some() {
+                    invoke(&mut s, CommandId::Undo);
+                    answer_rename(&mut s);
+                }
+                invoke(&mut s, CommandId::Undo);
+                assert!(s.engine.document().working.selection.is_none(), "{tag}: Undo clears selection");
+                invoke(&mut s, CommandId::Redo);
+                assert!(s.engine.document().working.selection.is_some(), "{tag}: Redo restores selection");
+                assert!(s.engine.backend().recorded_dabs.is_empty(), "{tag}: Undo/Redo leave no artwork dabs");
+            }
+        }
     }
 
     #[test]
@@ -4073,5 +4175,205 @@ mod painted_selection_checks {
         s.frame(tick * 10_000_000, tick * 10_000_000).unwrap();
         let edge_dabs = mask_dabs_for(&s, s.engine.backend().selection_updates.last().unwrap().id);
         assert!(edge_dabs.iter().any(|d| d.center.x >= 155. && (d.radii[0] - 24.0).abs() < 0.5));
+    }
+
+    #[test]
+    fn independent_routes_act_without_brush_refusal_or_deadline_while_wash_is_cold_and_failed() {
+        let cold_failed_wash = |s: &mut UiSession<Recorder>| {
+            s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+            s.renderer_mut().painting_unready = true;
+            s.renderer_mut().brush_unavailable = true;
+        };
+
+        let mut picker = session(Platform::Gtk);
+        let fg0 = picker.state.colors.foreground;
+        cold_failed_wash(&mut picker);
+        invoke(&mut picker, CommandId::Eyedropper);
+        let reqs0 = picker.renderer_mut().sample_requests.len();
+        picker.input(pointer_input(7, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [300., 300.], 1)).unwrap();
+        picker.input(pointer_input(7, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [300., 300.], 2)).unwrap();
+        picker.frame(3, 3).unwrap();
+        assert!(!picker.holding_input() && picker.state.notice.is_none() && picker.brush_asset_hold_deadline().is_none());
+        assert_eq!(picker.renderer_mut().sample_requests.len(), reqs0 + 1, "picker sampled under cold/failed Wash");
+        let rid = picker.renderer_mut().sample_requests.last().unwrap().request_id;
+        picker.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: rid, rgba: [0.1, 0.8, 0.2, 1.0], layer: None });
+        picker.frame(10_000_000, 10_000_000).unwrap();
+        assert_ne!(picker.state.colors.foreground, fg0);
+        assert!(picker.state.colors.foreground.linear_in(layer_core::color::RgbSpace::Srgb).unwrap()[1] > 0.5);
+
+        let mut pen_picker = session(Platform::Gtk);
+        cold_failed_wash(&mut pen_picker);
+        invoke(&mut pen_picker, CommandId::Eyedropper);
+        let reqs_p = pen_picker.renderer_mut().sample_requests.len();
+        pen_picker.input(pointer_input(8, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [300., 300.], 1)).unwrap();
+        pen_at(&mut pen_picker, 1, PenPhase::Move, [320., 300.]);
+        pen_picker.frame(2, 2).unwrap();
+        pen_at(&mut pen_picker, 2, PenPhase::Up, [320., 300.]);
+        assert!(!pen_picker.holding_input() && pen_picker.state.notice.is_none() && pen_picker.brush_asset_hold_deadline().is_none());
+        assert!(pen_picker.renderer_mut().sample_requests.len() > reqs_p);
+
+        let mut obj = session(Platform::Gtk);
+        obj.frame(1, 1).unwrap();
+        let img = layer_core::color::source::rgba8_source([120, 120], |_, _| [200, 40, 40, 255]);
+        let mut image_obj = layer_core::authored::ImageObject::new(img.into());
+        image_obj.affine = layer_core::Affine64([1., 0., 0., 1., 100., 100.]);
+        let (occ, edit) = obj.engine.document().create_object_layer_edit("Photo", image_obj, None, 0).unwrap();
+        obj.engine.apply_edit(edit).unwrap();
+        let handle = obj.engine.document().scene().object_handle(occ).unwrap();
+        obj.layer_action(LayerAction::Select { id: crate::session::occurrence_token(occ), mask: false }).unwrap();
+        cold_failed_wash(&mut obj);
+        obj.state.settings.finger_drawing = FingerDrawing::Object;
+        let grab = surface_at(&obj, [150., 150.]);
+        let drop = surface_at(&obj, [210., 190.]);
+        finger_sample(&mut obj, 8, ContactPhase::Down, [grab.x, grab.y], 1);
+        finger_sample(&mut obj, 8, ContactPhase::Up, [grab.x, grab.y], 5);
+        obj.frame(8_000_000, 8_000_000).unwrap();
+        assert!(obj.finger.object.is_some(), "tap picked object finger while Wash is cold/failed");
+        finger_sample(&mut obj, 9, ContactPhase::Down, [grab.x, grab.y], 10);
+        finger_sample(&mut obj, 9, ContactPhase::Move, [drop.x, drop.y], 20);
+        finger_sample(&mut obj, 9, ContactPhase::Up, [drop.x, drop.y], 30);
+        obj.frame(40_000_000, 40_000_000).unwrap();
+        assert!(!obj.holding_input() && obj.state.notice.is_none() && obj.brush_asset_hold_deadline().is_none());
+        let moved = obj.engine.document().scene().object(handle).unwrap().affine.0;
+        assert!((moved[4] - 160.).abs() < 2.0 && (moved[5] - 140.).abs() < 2.0, "object finger moved photo: {moved:?}");
+
+        let mut vec_s = session(Platform::Gtk);
+        vec_s.frame(1, 1).unwrap();
+        vec_s.layer_action(LayerAction::NewVector).unwrap();
+        let vlayer = vec_s.engine.document().working.occurrence.unwrap();
+        vec_s.select_brush(layer_core::DefaultBrushPreset::Monoline as u32).unwrap();
+        vec_s.renderer_mut().painting_unready = true;
+        vec_s.renderer_mut().brush_unavailable = true;
+        pen_at(&mut vec_s, 1, PenPhase::Down, [120., 220.]);
+        pen_at(&mut vec_s, 2, PenPhase::Move, [300., 220.]);
+        pen_at(&mut vec_s, 3, PenPhase::Up, [300., 220.]);
+        vec_s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(!vec_s.holding_input() && vec_s.state.notice.is_none() && vec_s.brush_asset_hold_deadline().is_none());
+        assert_eq!(vec_s.engine.document().scene().vector_layer(vlayer).unwrap().path_count(), 1, "vector line drew under cold/failed shaders");
+        cold_failed_wash(&mut vec_s);
+        vec_s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
+        invoke(&mut vec_s, CommandId::EraseWholePaths);
+        pen_at(&mut vec_s, 10, PenPhase::Down, [200., 220.]);
+        pen_at(&mut vec_s, 11, PenPhase::Move, [220., 220.]);
+        pen_at(&mut vec_s, 12, PenPhase::Up, [220., 220.]);
+        vec_s.frame(20_000_000, 20_000_000).unwrap();
+        assert!(!vec_s.holding_input() && vec_s.state.notice.is_none() && vec_s.brush_asset_hold_deadline().is_none());
+        assert_eq!(vec_s.engine.document().scene().vector_layer(vlayer).unwrap().path_count(), 0, "vector erase under Paint erased under cold/failed Wash");
+
+        let mut nav = session(Platform::Gtk);
+        cold_failed_wash(&mut nav);
+        invoke(&mut nav, CommandId::Hand);
+        let cam0 = nav.state.camera.view();
+        nav.input(pointer_input(1, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [200., 200.], 1)).unwrap();
+        nav.input(pointer_input(1, ContactPhase::Move, PointerKind::Pen, PointerButton::Primary, [320., 260.], 2)).unwrap();
+        nav.input(pointer_input(1, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [320., 260.], 3)).unwrap();
+        pen_at(&mut nav, 2, PenPhase::Down, [200., 200.]);
+        pen_at(&mut nav, 3, PenPhase::Up, [200., 200.]);
+        assert!(!nav.holding_input() && nav.state.notice.is_none() && nav.brush_asset_hold_deadline().is_none());
+        assert_ne!(nav.state.camera.view(), cam0, "Hand panned under cold/failed Wash");
+
+        let mut reg = session(Platform::Gtk);
+        cold_failed_wash(&mut reg);
+        reg.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: false, source: RegionSource::Visible } }).unwrap();
+        pen_at(&mut reg, 1, PenPhase::Down, [200., 200.]);
+        pen_at(&mut reg, 2, PenPhase::Up, [200., 200.]);
+        reg.frame(10_000_000, 10_000_000).unwrap();
+        assert!(!reg.holding_input() && reg.state.notice.is_none() && reg.brush_asset_hold_deadline().is_none());
+        assert_eq!(reg.renderer_mut().region_requests.len(), 1, "Wand issued region request under cold/failed Wash");
+        let rid = reg.renderer_mut().region_requests[0].request_id;
+        reg.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            next: None, translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None, tonal_sample: None,
+            placement: layer_core::Affine::IDENTITY, request_id: rid,
+            pixels: std::sync::Arc::new(layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff00_00ff]).unwrap()),
+        });
+        reg.frame(20_000_000, 20_000_000).unwrap();
+        assert!(reg.engine.document().working.selection.is_some());
+
+        let mut xform = session(Platform::Gtk);
+        xform.frame(1, 1).unwrap();
+        invoke(&mut xform, CommandId::SelectAll);
+        invoke(&mut xform, CommandId::FillSelection);
+        xform.frame(10_000_000, 10_000_000).unwrap();
+        cold_failed_wash(&mut xform);
+        xform.renderer_mut().bounds_reply = Some(Ok(layer_core::Rect { min: Point { x: 100., y: 100. }, max: Point { x: 400., y: 400. } }));
+        invoke(&mut xform, CommandId::ScaleRotate);
+        xform.frame(20_000_000, 20_000_000).unwrap();
+        assert!(xform.operation.active());
+        let quad0 = xform.operation.quad();
+        pen_at(&mut xform, 1, PenPhase::Down, [250., 250.]);
+        pen_at(&mut xform, 2, PenPhase::Move, [310., 280.]);
+        pen_at(&mut xform, 3, PenPhase::Up, [310., 280.]);
+        xform.frame(30_000_000, 30_000_000).unwrap();
+        assert!(!xform.holding_input() && xform.state.notice.is_none() && xform.brush_asset_hold_deadline().is_none());
+        assert_ne!(xform.operation.quad(), quad0, "Transform dragged under cold/failed Wash");
+    }
+
+    #[test]
+    fn mask_paint_waits_for_admitted_brush_and_refuses_immediately_on_reason() {
+        let p_tip_px: std::sync::Arc<[u8]> = vec![210u8; 16 * 16].into();
+        let p_tip_id = layer_core::tip_masks::tip_identity(16, 16, &p_tip_px);
+        let p_tip_asset = layer_core::tip_masks::tip_asset_id(&p_tip_id);
+        let p_tex_px: std::sync::Arc<[u8]> = vec![160u8; 16 * 16].into();
+        let p_tex_id = layer_core::tip_masks::tip_identity(16, 16, &p_tex_px);
+        let p_tex_asset = layer_core::paper::paper_asset_id(&p_tex_id);
+        let airbrush = layer_core::DefaultBrushPreset::Airbrush as u32;
+
+        for saved in [false, true] {
+            let tag = if saved { "saved" } else { "quick" };
+            let mut s = session(Platform::Gtk);
+            prepare_flat_dry_brush(&mut s, layer_core::DefaultBrushPreset::Airbrush, 24.0, 0.7);
+            let _ = enter_mask(&mut s, saved);
+            s.renderer_mut().painting_unready = true;
+            pen_at(&mut s, 1, PenPhase::Down, [100., 200.]);
+            pen_at(&mut s, 2, PenPhase::Move, [180., 200.]);
+            pen_at(&mut s, 3, PenPhase::Up, [220., 200.]);
+            assert!(s.holding_input(), "{tag}: admitted dry brush waits for readiness");
+            s.renderer_mut().painting_unready = false;
+            let mut tick = 2;
+            drain_mask_gestures(&mut s, &mut tick, 0x0000_00ff);
+            assert!(!s.holding_input() && s.state.notice.is_none());
+
+            if saved {
+                let mut lock_s = session(Platform::Gtk);
+                prepare_flat_dry_brush(&mut lock_s, layer_core::DefaultBrushPreset::Airbrush, 24.0, 0.7);
+                lock_s.try_mutate_session(|m| {
+                    m.tools.set_tip(airbrush, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::image(p_tip_asset.clone()))
+                }).unwrap();
+                lock_s.dispatch(UiAction::SelectBrush { id: airbrush }).unwrap();
+                let occ = enter_mask(&mut lock_s, true).unwrap();
+                lock_s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: crate::session::occurrence_token(occ), value: true } }).unwrap();
+                lock_s.renderer_mut().painting_unready = true;
+                pen_at(&mut lock_s, 1, PenPhase::Down, [100., 200.]);
+                pen_at(&mut lock_s, 2, PenPhase::Up, [140., 200.]);
+                assert!(!lock_s.holding_input(), "locked saved selection refuses immediately");
+                assert!(lock_s.state.notice.as_ref().is_some_and(|n| n.text.contains("locked")));
+            }
+
+            let mut wet_s = session(Platform::Gtk);
+            let wet = layer_core::DefaultBrushPreset::WatercolorWash as u32;
+            wet_s.dispatch(UiAction::SelectBrush { id: wet }).unwrap();
+            let _ = enter_mask(&mut wet_s, saved);
+            wet_s.renderer_mut().painting_unready = true;
+            wet_s.renderer_mut().brush_unavailable = true;
+            pen_at(&mut wet_s, 1, PenPhase::Down, [100., 200.]);
+            pen_at(&mut wet_s, 2, PenPhase::Up, [140., 200.]);
+            assert!(!wet_s.holding_input(), "{tag}: wash refuses immediately instead of waiting");
+            assert!(wet_s.state.notice.as_ref().is_some_and(|n| n.text.contains("dry brushes")));
+
+            let wet_tex = layer_core::DefaultBrushPreset::ALL.into_iter()
+                .find(|p| crate::tools::defaults(*p).execution != layer_core::BrushExecution::Dry && *p != layer_core::DefaultBrushPreset::WatercolorWash);
+            if let Some(preset) = wet_tex {
+                let id = preset as u32;
+                let _ = wet_s.try_mutate_session(|m| {
+                    m.tools.set_texture(id, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTexture::image(p_tex_asset.clone()))
+                });
+                wet_s.state.notice = None;
+                wet_s.dispatch(UiAction::SelectBrush { id }).unwrap();
+                pen_at(&mut wet_s, 3, PenPhase::Down, [100., 200.]);
+                pen_at(&mut wet_s, 4, PenPhase::Up, [140., 200.]);
+                assert!(!wet_s.holding_input(), "{tag}: wet brush refuses immediately instead of waiting");
+                assert!(wet_s.state.notice.as_ref().is_some_and(|n| n.text.contains("dry brushes")));
+            }
+        }
     }
 }

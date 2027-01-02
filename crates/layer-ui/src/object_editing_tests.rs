@@ -968,12 +968,13 @@ fn input_held_for_painting_readiness_keeps_saving_waiting() {
     let (mut s, layer, [front, _]) = fixture();
     s.select_objects(layer, [front].into()).unwrap();
     invoke(&mut s, CommandId::TransformFlipHorizontal);
-    s.renderer_mut().painting_unready = true;
+    s.renderer_mut().settling = true;
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.pen(event(&s, 2, PenPhase::Up, 0.5));
+    assert!(s.holding_input());
     for command in [CommandId::SaveDocument, CommandId::SaveDocumentAs] { assert!(!s.command(command).enabled, "{command:?} waits for the held input"); }
     for command in [CommandId::Undo, CommandId::TransformFlipVertical] { assert!(s.command(command).enabled, "{command:?} is not a document snapshot"); }
-    s.renderer_mut().painting_unready = false;
+    s.renderer_mut().settling = false;
     for frame in 1..20 { s.frame(frame * 10_000_000, frame * 10_000_000).unwrap(); }
     assert!(s.command(CommandId::SaveDocumentAs).enabled);
 }

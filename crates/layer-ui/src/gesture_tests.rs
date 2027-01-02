@@ -2814,13 +2814,13 @@ fn blur_retains_fill_finger_id_so_finite_cancel_discards_deferred_fill_down() {
     let mut s = painted_session();
     s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut s, CommandId::Fill);
-    s.renderer_mut().painting_unready = true;
+    s.renderer_mut().settling = true;
     touch(&mut s, 1, ContactPhase::Down, [200., 240.], 10);
-    assert!(s.holding_input(), "precondition: unready Fill Down enters deferred queue");
+    assert!(s.holding_input(), "precondition: pending backing holds Fill Down in deferred queue");
     s.input(UiInput::Blur).unwrap();
     touch(&mut s, 1, ContactPhase::Cancel, [200., 240.], 25);
     assert!(!s.holding_input(), "finite Cancel after Blur must discard deferred Fill Down immediately");
-    s.renderer_mut().painting_unready = false;
+    s.renderer_mut().settling = false;
     for ms in [40u64, 60, 80] {
         let now = 1_000_000_000 + ms * 1_000_000;
         s.frame(now, now).unwrap();

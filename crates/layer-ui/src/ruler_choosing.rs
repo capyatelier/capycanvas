@@ -1909,16 +1909,17 @@ mod tests {
             let hook = [start[0] + 10. * unit, start[1] - 3. * unit];
             let steer = [start[0] + 3. * unit, start[1] - 42. * unit];
             let end = [start[0], start[1] - 110. * unit];
-            ve.renderer_mut().painting_unready = blocked;
+            ve.renderer_mut().settling = blocked;
             ve.pen(pen_event_at(&ve, 10, PenPhase::Down, start, t0, 0.7, SampleFlags::PRIMARY));
             ve.pen(pen_event_at(&ve, 11, PenPhase::Move, hook, t0 + 10_000_000, 0.72, SampleFlags::PRIMARY));
+            assert_eq!(ve.holding_input(), blocked, "blocked={blocked}: pending backing holds vector erase");
             ve.frame(t0 + 10_000_000, t0 + 10_000_000).unwrap();
             if change_mode {
                 invoke(&mut ve, CommandId::EraseTouchedPart);
             } else {
                 ve.dispatch(UiAction::SetBrushSize { value: 60. }).unwrap();
             }
-            ve.renderer_mut().painting_unready = false;
+            ve.renderer_mut().settling = false;
             ve.frame(t0 + 15_000_000, t0 + 15_000_000).unwrap();
             ve.pen(pen_event_at(&ve, 12, PenPhase::Move, steer, t0 + 20_000_000, 0.78, SampleFlags::PRIMARY));
             ve.frame(t0 + 20_000_000, t0 + 20_000_000).unwrap();

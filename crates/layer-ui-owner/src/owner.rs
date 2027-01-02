@@ -25351,8 +25351,8 @@ mod tests {
             assert!(!h.ime_enabled(), "web={web_batch}: phone typing sheet replaces on-screen keyboard");
 
             let cam0 = h.owner.session().camera().zoom;
-            let (p0, p1) = ([120.0, 180.0], [270.0, 180.0]);
-            let (m0, m1) = ([60.0, 180.0], [330.0, 180.0]);
+            let (p0, p1) = ([120.0, 300.0], [270.0, 300.0]);
+            let (m0, m1) = ([60.0, 120.0], [330.0, 120.0]);
             h.send_touch(&[(1, ctk::PointerPhase::Down, p0), (2, ctk::PointerPhase::Down, p1)]);
             h.send_touch(&[(1, ctk::PointerPhase::Move, m0), (2, ctk::PointerPhase::Move, m1)]);
             h.send_touch(&[(1, ctk::PointerPhase::Up, m0), (2, ctk::PointerPhase::Up, m1)]);
@@ -25362,7 +25362,8 @@ mod tests {
 
             let caret = h.owner.session().state().text_typing.as_ref().unwrap().caret_rect;
             let sheet_top = h.shared.ui.presented_hits().regions.surface_bounds(sheet_id).map_or(420.0, |r| r.y);
-            let word_pt = [(caret[0] - 40.0).clamp(32.0, 358.0), (caret[1] + caret[3] * 0.5).clamp(80.0, sheet_top - 24.0)];
+            let word_pt = [(caret[0] - 40.0).clamp(32.0, 358.0), caret[1] + caret[3] * 0.5];
+            assert!(word_pt[1] > 80.0 && word_pt[1] < sheet_top, "web={web_batch}: word point {word_pt:?} must lie below 80 and above sheet {sheet_top}");
             h.send_touch(&[(3, ctk::PointerPhase::Down, word_pt)]);
             assert!(h.owner.session().open_surfaces().iter().any(|s| s.id() == sheet_id), "web={web_batch}: typing sheet stays open on finger Down");
             h.send_touch(&[(3, ctk::PointerPhase::Up, word_pt)]);
