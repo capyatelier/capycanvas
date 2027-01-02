@@ -560,6 +560,7 @@ impl ClosingDocument {
         presented.settings = self.latest.settings.clone();
         presented.launch = self.latest.launch;
         presented.startup_backdrop = self.latest.startup_backdrop;
+        presented.discards_kept = self.latest.discards_kept;
         presented.system_bars = self.latest.system_bars;
         presented.phone_edge_mask = self.latest.phone_edge_mask;
         presented.phone_android_exclusions = self.latest.phone_android_exclusions.clone();

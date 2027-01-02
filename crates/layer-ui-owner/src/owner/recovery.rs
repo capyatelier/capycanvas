@@ -4,17 +4,18 @@ use crate::owner_state::OwnerMsg;
 use ctk_runtime::platform::{JobLane, Outcome};
 use ctk_runtime::services::FileHandle;
 use ctk_runtime::state::{Delivery, ShellCmd, UiMsg};
+use layer_host::gallery::{GalleryDecodedThumb, premultiply_rgba};
 use layer_host::recovery::{Capture, Discarded, Notice, RecoverySession, ReopenQuery, Reopened, Restored, SessionLayout};
 use layer_host::session_stores::{KeepCapture, SaveHold, SaveProof, SessionStores};
-use layer_ui::gallery::{DocumentOrigin, GalleryDrawing, GalleryRef};
-use layer_core::package::session_store::Refusal;
+use layer_ui::gallery::{DocumentOrigin, GalleryDrawing, GalleryRef, GalleryThumb};
+use layer_core::package::{preview::Preview, session_store::Refusal};
 use layer_ui::session_recovery::{MAX_SESSION_DRAWINGS, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing};
-use layer_canvas_host::render_thread::RenderWorker;
+use layer_canvas_host::render_thread::{FrameBarrier, RenderWorker};
 use layer_ui::{BeginSource, EditorStamp, LeaveProof, MessageId, Place, SessionRestore, UiSession};
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}};
 
 const NOT_READY: &str = "Session recovery is not ready";
 
@@ -59,6 +60,8 @@ enum Job {
     DiscardSetAside(PathBuf),
     Discard { drawing: SessionDrawing, capture: Box<layer_ui::SessionCapture>, at_ms: u64 },
     ListDiscarded,
+    ReadDiscardedPreview { entry: Discarded, thumb: GalleryThumb, bound: u32, job: super::gallery::ThumbJob },
+    WriteDiscardedPreview { key: String, at_ms: u64, preview: Preview, cancel: Arc<AtomicBool> },
     RestoreDiscarded { copy: GalleryRef, id: u64, open: Vec<Option<String>>, localization: Arc<layer_ui::Localizer>, shows: bool },
     DeleteDiscarded(Vec<GalleryRef>),
     Checkpoint {
@@ -90,6 +93,8 @@ pub(crate) enum Done {
     Finished(Result<(), String>),
     Discarded { tab: u64, result: Result<GalleryRef, String> },
     ListedDiscarded(Result<Vec<Discarded>, String>),
+    DiscardedPreviewRead { thumb: GalleryThumb, bound: u32, job: super::gallery::ThumbJob, result: Option<super::gallery::LoadedThumb> },
+    DiscardedPreviewWritten { key: String, at_ms: u64, written: bool },
     DiscardedChanged(Result<(), String>),
     Lost { error: String, window_lost: bool },
 }
@@ -97,7 +102,7 @@ pub(crate) enum Done {
 enum LaneJob { Work(Job), Reopen { query: ReopenQuery, active: Option<(Arc<AtomicU64>, u64)> } }
 enum LaneReply { Done(Done), Reopened(Option<Reopened>), Missing }
 
-pub struct RecoveryReply(pub(crate) Done);
+pub struct RecoveryReply(pub(crate) Done, pub(crate) bool);
 impl RecoveryReply {
     pub(super) fn opens_drawing(&self) -> bool { matches!(self.0, Done::Restored { .. } | Done::Copied { .. }) }
     pub(super) fn leaves_drawing(&self) -> bool { self.opens_drawing() || matches!(self.0, Done::Reopened(..)) }
@@ -105,8 +110,12 @@ impl RecoveryReply {
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }
 
+type DiscardPreview = (String, u64, layer_core::ArtworkCapture, Option<FrameBarrier>);
+
 pub(super) struct OwnerRecovery {
     lane: JobLane,
+    preview_lane: Option<JobLane>,
+    preview_cancel: Arc<AtomicBool>,
     window: Session,
     pending_reopens: Arc<AtomicUsize>,
     owner: OwnerSender,
@@ -117,8 +126,9 @@ pub(super) struct OwnerRecovery {
     serial: u64,
     set_aside: VecDeque<Notice>,
     installed: BTreeSet<u64>,
-    discarding: BTreeMap<u64, EditorStamp>,
+    discarding: BTreeMap<u64, (EditorStamp, Option<DiscardPreview>)>,
     discarded: Vec<(String, GalleryRef)>,
+    discarded_entries: HashMap<GalleryRef, Discarded>,
     refused: Vec<(u64, String)>,
     next_held_id: u64,
     last_put_away: u64,
@@ -136,10 +146,6 @@ pub(super) struct OwnerRecovery {
 
 #[cfg(test)]
 impl OwnerRecovery {
-    pub(super) fn is_ready(&self) -> bool {
-        self.stores.is_some()
-    }
-
     pub(super) fn is_idle(&self) -> bool {
         !self.restoring && self.jobs == 0
     }
@@ -240,6 +246,18 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
             Done::Discarded { tab, result: window.discard(drawing, Some(*capture), at_ms).await.map(|()| discarded) }
         }
         Job::ListDiscarded => Done::ListedDiscarded(window.discarded().await),
+        Job::ReadDiscardedPreview { entry, thumb, bound, job } => {
+            let pixels = window.read_discarded_preview(&entry).await.ok().flatten().and_then(|preview| {
+                let [width, height] = preview.size();
+                super::gallery::fit_thumb(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }, bound)
+            });
+            let result = pixels.map(|pixels| super::gallery::LoadedThumb { pixels: Some(pixels), cache: None, size: None });
+            Done::DiscardedPreviewRead { thumb, bound, job, result }
+        }
+        Job::WriteDiscardedPreview { key, at_ms, preview, cancel } => {
+            let written = !cancel.load(Ordering::Acquire) && window.write_discarded_preview(&key, at_ms, &preview).await.unwrap_or(false);
+            Done::DiscardedPreviewWritten { key, at_ms, written }
+        }
         Job::RestoreDiscarded { copy, id, open, localization, shows } => {
             let restored = async {
                 check_room(&window.saved_keys(), &open)?;
@@ -285,7 +303,7 @@ fn open_failed(error: String, opening: layer_host::recovery::Opening) -> Done {
 }
 
 impl OwnerRecovery {
-    pub(super) fn spawn(lane: JobLane, sessions: PathBuf, layout: SessionLayout, owner: OwnerSender, now_ns: u64) -> Self {
+    pub(super) fn spawn(lane: JobLane, preview_lane: Option<JobLane>, sessions: PathBuf, layout: SessionLayout, owner: OwnerSender, now_ns: u64) -> Self {
         let window: Session = Arc::default();
         let pending_reopens = Arc::new(AtomicUsize::new(0));
         let (opened, sender, yield_counter) = (window.clone(), owner.clone(), pending_reopens.clone());
@@ -314,10 +332,10 @@ impl OwnerRecovery {
                 Outcome::Failed(error) => open_failed(error, Default::default()),
                 Outcome::Cancelled => open_failed("Session recovery stopped".into(), Default::default()),
             };
-            sender.send(OwnerMsg::Recovery(RecoveryReply(done)));
+            sender.send(OwnerMsg::Recovery(RecoveryReply(done, true)));
         });
         Self {
-            lane, window, pending_reopens, owner, stores: None, jobs: 1, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(), discarding: BTreeMap::new(), discarded: Vec::new(), refused: Vec::new(),
+            lane, preview_lane, preview_cancel: Arc::new(AtomicBool::new(false)), window, pending_reopens, owner, stores: None, jobs: 1, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(), discarding: BTreeMap::new(), discarded: Vec::new(), discarded_entries: HashMap::new(), refused: Vec::new(),
             next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, last_put_away: u64::MAX, next_checkpoint: now_ns.saturating_add(interval_ns()), closing: None, last_error: None,
             active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false, adopted: None, waiting: VecDeque::new(), opens: Vec::new(),
         }
@@ -330,11 +348,14 @@ impl OwnerRecovery {
     }
 
     fn submit(&mut self, job: LaneJob, open: Option<PendingOpen>) {
-        self.jobs += 1;
+        let counted = !matches!(job, LaneJob::Work(Job::ReadDiscardedPreview { .. } | Job::WriteDiscardedPreview { .. }));
+        if counted { self.jobs += 1; }
         let reopen_guard = matches!(job, LaneJob::Reopen { .. }).then(|| ReopenGuard::new(self.pending_reopens.clone()));
         let (cutoff, window, owner) = (self.last_put_away, self.window.clone(), self.owner.clone());
         let check = window.clone();
         let discards = match &job { LaneJob::Work(Job::Discard { drawing, .. }) => Some(drawing.id), _ => None };
+        let read_thumb = match &job { LaneJob::Work(Job::ReadDiscardedPreview { thumb, bound, job, .. }) => Some((thumb.clone(), *bound, *job)), _ => None };
+        let writes_preview = matches!(job, LaneJob::Work(Job::WriteDiscardedPreview { .. }));
         self.lane.request_async(|| false, move || async move {
             let _reopen_guard = reopen_guard;
             if let LaneJob::Reopen { active: Some((cur, id)), .. } = &job && cur.load(Ordering::Acquire) != *id { return LaneReply::Reopened(None); }
@@ -357,14 +378,23 @@ impl OwnerRecovery {
                 (Some(open), other) => Done::Reopened(open, None, is_empty(&check).then(|| err(other))),
                 (None, Outcome::Done(LaneReply::Done(done))) => done,
                 (None, Outcome::Done(_)) => Done::Lost { error: "Session recovery stopped".into(), window_lost: true },
-                (None, other) => match (discards, is_empty(&check)) {
-                    (Some(tab), false) => Done::Discarded { tab, result: Err(err(other)) },
-                    (_, window_lost) => Done::Lost { error: err(other), window_lost },
+                (None, other) => match (discards, read_thumb, writes_preview, is_empty(&check)) {
+                    (Some(tab), _, _, false) => Done::Discarded { tab, result: Err(err(other)) },
+                    (_, Some((thumb, bound, job)), _, false) => Done::DiscardedPreviewRead { thumb, bound, job, result: None },
+                    (_, _, true, false) => Done::DiscardedPreviewWritten { key: String::new(), at_ms: 0, written: false },
+                    (_, _, _, window_lost) => Done::Lost { error: err(other), window_lost },
                 },
             };
-            owner.send(OwnerMsg::Recovery(RecoveryReply(done)));
+            owner.send(OwnerMsg::Recovery(RecoveryReply(done, counted)));
         });
     }
+
+    pub(super) fn is_ready(&self) -> bool { self.stores.is_some() }
+    pub(super) fn discarded_entry(&self, id: &GalleryRef) -> Option<&Discarded> { self.discarded_entries.get(id) }
+    pub(super) fn read_discarded_preview(&mut self, entry: Discarded, thumb: GalleryThumb, bound: u32, job: super::gallery::ThumbJob) {
+        self.send(Job::ReadDiscardedPreview { entry, thumb, bound, job });
+    }
+    pub(super) fn cancel_previews(&mut self) { layer_core::cancel(&self.preview_cancel); self.preview_lane = None; }
 
     fn send(&mut self, job: Job) { self.submit(LaneJob::Work(job), None); }
 
@@ -424,7 +454,8 @@ impl OwnerRuntime {
             Ok(lane) => lane,
             Err(error) => return eprintln!("capy-owner recovery unavailable: {error}"),
         };
-        self.recovery = Some(OwnerRecovery::spawn(lane, sessions, layout, owner, self.now_ns()));
+        let preview_lane = self.loop_host.job_lane("capy-discard-preview").ok();
+        self.recovery = Some(OwnerRecovery::spawn(lane, preview_lane, sessions, layout, owner, self.now_ns()));
     }
 
     fn recovery_placeholder(&self) -> Option<u64> {
@@ -499,7 +530,7 @@ impl OwnerRuntime {
         let (waits, ends) = (reply.opens_drawing() && self.restoring_waits(), self.window_ends());
         let Some(recovery) = self.recovery.as_mut() else { return };
         if waits { recovery.waiting.push_back(reply); return; }
-        recovery.jobs -= 1;
+        if reply.1 { recovery.jobs -= 1; }
         match reply.0 {
             Done::Opened { stores, set_aside, unreadable, refused, active_key, saved_keys } => {
                 recovery.set_aside.extend(set_aside);
@@ -592,6 +623,8 @@ impl OwnerRuntime {
             Done::Finished(result) => if let Err(error) = result { self.surface_recovery_error(error); },
             Done::Discarded { tab, result } => self.finish_discard(tab, result),
             Done::ListedDiscarded(listed) => self.show_discarded(listed),
+            Done::DiscardedPreviewRead { thumb, bound, job, result } => self.finish_gallery_thumb(thumb, bound, job, result),
+            Done::DiscardedPreviewWritten { key, at_ms, written } => if written && !self.window_ends() { self.retry_discarded_thumb(&GalleryRef::discarded(&key, at_ms)); },
             Done::DiscardedChanged(result) => if let Err(error) = result { self.surface_host_error(error); },
             Done::Lost { error, window_lost } => self.on_recovery_lost(error, window_lost),
         }
@@ -601,7 +634,7 @@ impl OwnerRuntime {
     fn on_recovery_lost(&mut self, error: String, window_lost: bool) {
         let silent = window_lost && self.recovery.as_ref().is_none_or(|r| r.stores.is_none());
         if let Some(recovery) = self.recovery.as_mut() {
-            if window_lost { recovery.stores = None; }
+            if window_lost { recovery.stores = None; recovery.discarded_entries.clear(); layer_core::cancel(&recovery.preview_cancel); }
             (recovery.restoring, recovery.closing) = (false, None);
         }
         if !silent { self.surface_recovery_error(if window_lost { layer_ui::document_recovery_unavailable(&self.localization, &error) } else { error.clone() }); }
@@ -952,6 +985,8 @@ impl OwnerRuntime {
         self.unsaved_work_without_copy() || self.save_unrecorded()
     }
 
+    pub(super) fn discards_kept(&self) -> bool { self.recovery.as_ref().is_some_and(|recovery| !recovery.unavailable()) }
+
     pub(super) fn recovery_busy(&self) -> bool { self.recovery.as_ref().is_some_and(|recovery| recovery.jobs > 0) }
 
     pub(super) fn begin_clean_exit(&mut self) -> Result<(), Option<String>> {
@@ -1014,16 +1049,20 @@ impl OwnerRuntime {
         let Some(&(first, _)) = tabs.first() else { return Ok(()) };
         let stored = match self.recovery.as_mut().filter(|recovery| !recovery.unavailable()) {
             Some(recovery) if recovery.stores.is_none() => return Err(self.discard_refusal(first, NOT_READY)),
-            Some(recovery) => { recovery.discarding.extend(tabs.iter().cloned()); true }
+            Some(recovery) => { recovery.discarding.extend(tabs.iter().map(|(tab, stamp)| (*tab, (stamp.clone(), None)))); true }
             None => false,
         };
+        let mut selected_barrier = (stored && self.discarding(selected) && !self.session.rendering_suspended())
+            .then(|| self.session.engine().backend().await_frames().ok())
+            .flatten();
         if stored && self.discarding(selected) && let Err(error) = self.step_off(selected) {
             for (tab, _) in &tabs { self.stop_discarding(*tab); }
             return Err(error);
         }
         let mut refused = Vec::new();
         for (tab, stamp) in tabs {
-            let sent = if stored { self.send_discard(tab) } else { self.finish_leave(tab, Departure::Discarded(stamp), true, SwapPublish::Canvas) };
+            let barrier = (tab == selected).then(|| selected_barrier.take()).flatten();
+            let sent = if stored { self.send_discard(tab, barrier) } else { self.finish_leave(tab, Departure::Discarded(stamp), true, SwapPublish::Canvas) };
             if let Err(error) = sent {
                 refused.push((tab, self.discard_refusal(tab, &error)));
                 self.stop_discarding(tab);
@@ -1046,25 +1085,54 @@ impl OwnerRuntime {
         self.adopt_project(blank, BeginSource::Clean, true, SwapPublish::Canvas).map(drop)
     }
 
-    fn stop_discarding(&mut self, tab: u64) -> Option<EditorStamp> { self.recovery.as_mut()?.discarding.remove(&tab) }
+    fn stop_discarding(&mut self, tab: u64) -> Option<(EditorStamp, Option<DiscardPreview>)> { self.recovery.as_mut()?.discarding.remove(&tab) }
 
-    fn send_discard(&mut self, tab: u64) -> Result<(), String> {
+    fn send_discard(&mut self, tab: u64, barrier: Option<FrameBarrier>) -> Result<(), String> {
         let capture = self.capture_for_hold(tab)?.ok_or(NOT_READY)?;
         let recovery = self.recovery.as_mut().ok_or(NOT_READY)?;
         let key = recovery.key(tab).ok_or(NOT_READY)?;
-        recovery.discarding.insert(tab, capture.editor_stamp().clone());
-        recovery.send(Job::Discard { drawing: SessionDrawing { id: tab, key }, capture: Box::new(capture), at_ms: wall_now_ms() });
+        let at_ms = wall_now_ms();
+        let preview = (key.clone(), at_ms, capture.editor.artwork().clone(), barrier);
+        recovery.discarding.insert(tab, (capture.editor_stamp().clone(), Some(preview)));
+        recovery.send(Job::Discard { drawing: SessionDrawing { id: tab, key }, capture: Box::new(capture), at_ms });
         Ok(())
     }
 
+    fn spawn_discarded_preview(&self, (key, at_ms, mut artwork, barrier): DiscardPreview) {
+        if self.window_ends() { return; }
+        let gpu = self.session.engine().backend().snapshot_gpu().ok().or_else(|| self.gallery.snapshot_gpu.clone());
+        let (Some(gpu), Some(recovery)) = (gpu, self.recovery.as_ref()) else { return };
+        let Some(lane) = recovery.preview_lane.clone() else { return };
+        let (cancelled, owner) = (recovery.preview_cancel.clone(), recovery.owner.clone());
+        lane.request_async(|| false, move || async move {
+            if let Some(barrier) = barrier && layer_core::unless_cancelled(&cancelled, barrier.resolve()).await.is_none() { return None; }
+            if cancelled.load(Ordering::Acquire) { return None; }
+            gpu.capture_vector_fallbacks_async(&mut artwork, &cancelled).await;
+            (!cancelled.load(Ordering::Acquire)).then_some(())?;
+            gpu.package_preview_async(&artwork, &cancelled).await.map(|captured| captured.preview)
+        }, move |outcome| {
+            if let Outcome::Done(Some(preview)) = outcome {
+                owner.send(OwnerMsg::Gallery(super::gallery::GalleryReply(super::gallery::GalleryDone::DiscardedPreviewRendered { key, at_ms, preview })));
+            }
+        });
+    }
+
+    pub(super) fn write_discarded_preview(&mut self, key: String, at_ms: u64, preview: Preview) {
+        if self.window_ends() { return; }
+        let Some(recovery) = self.recovery.as_mut().filter(|r| r.stores.is_some()) else { return };
+        let cancel = recovery.preview_cancel.clone();
+        recovery.send(Job::WriteDiscardedPreview { key, at_ms, preview, cancel });
+    }
+
     fn finish_discard(&mut self, tab: u64, result: Result<GalleryRef, String>) {
-        let Some(stamp) = self.stop_discarding(tab) else { return };
+        let Some((stamp, preview)) = self.stop_discarding(tab) else { return };
         let name = self.drawing_title(tab);
         let left = result.and_then(|discarded| {
             self.finish_leave(tab, Departure::Discarded(stamp), true, SwapPublish::Canvas)
                 .map_err(|_| layer_ui::DocumentTransportRefusal::SnapshotChanged.message(&self.localization).to_string())?;
             Ok((name, discarded))
         }).map_err(|cause| ((tab, self.discard_refusal(tab, &cause)), cause));
+        if left.is_ok() && let Some(preview) = preview { self.spawn_discarded_preview(preview); }
         if left.is_err() {
             self.reset_close(tab);
             if let Some((recovery, session)) = self.recovery.as_mut().zip(self.drawing_tabs.session_for(&self.session, tab)) {
@@ -1109,11 +1177,21 @@ impl OwnerRuntime {
     }
 
     fn show_discarded(&mut self, listed: Result<Vec<Discarded>, String>) {
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.discarded_entries = match &listed {
+                Ok(found) => found.iter().map(|entry| (discarded_ref(entry), entry.clone())).collect(),
+                Err(_) => HashMap::new(),
+            };
+        }
         self.gallery.state.discarded = Some(listed.map(|found| found.into_iter().map(|entry| {
             let name = entry.name.unwrap_or_else(|| self.localization.text(MessageId::DOCUMENTS_UNTITLED).to_string());
             GalleryDrawing::discarded(&entry.key, entry.at_ms, name, entry.size, entry.bytes)
         }).collect()));
+        let live: BTreeSet<GalleryRef> = self.gallery.state.discarded.iter().flatten().flatten().map(|d| d.id.clone()).collect();
+        self.gallery.state.unavailable_thumbs.retain(|id, _| !id.is_discarded() || live.contains(id));
         if self.gallery.state.listed { self.gallery.state.prune_selected_drawings(); }
+        self.gallery.plan_gallery_thumbs(None);
+        self.fill_gallery_thumbs();
         self.publish_gallery_snapshot();
     }
 

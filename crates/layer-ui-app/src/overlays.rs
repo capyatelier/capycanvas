@@ -573,7 +573,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         )
     });
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
-    let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
+    let pending = inputs.read(|ctx| {
+        let snap = ctx.frame().snapshot?;
+        pending_close_confirm(&snap.host.requests).map(|(id, heading)| (id, heading.to_owned(), snap.discards_kept))
+    });
     let window_question = inputs.read(|ctx| ctx.state().window_question.clone());
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, ctx.frame().dialog_visible, DialogRole::Alert));
@@ -908,7 +911,8 @@ fn single_pane_in(ctx: &CapyEventCtx<'_>) -> bool {
 }
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
-    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.window_question.clone(), state.session_recovery.clone())
+    let kept = state.snapshot.as_deref().is_some_and(|s| s.discards_kept);
+    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned(), kept)), state.window_question.clone(), state.session_recovery.clone())
 }
 
 fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppIntent> {

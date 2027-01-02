@@ -23,6 +23,7 @@ documents-discarded-count = { $count ->
 }
 documents-discard-refused = Не удалось переместить «{ $name }» в «Недавно удалённые», рисунок остаётся открытым. { $detail }
 documents-unsaved-description = Изменения будут потеряны, если закрыть без сохранения.
+documents-discarded-description = Отброшенная работа попадает в «Недавно удалённые».
 documents-discard = Отбросить изменения
 documents-new = Новый рисунок
 documents-open = Открыть рисунок или фотографию

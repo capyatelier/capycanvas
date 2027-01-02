@@ -553,7 +553,7 @@ impl GalleryDrawing {
     }
 
     pub fn picture_version(&self, unsaved_tabs: &[UnsavedTab]) -> Option<PictureVersion> {
-        let file = || (self.id.has_file() && !self.importing).then_some(PictureVersion::File { modified_ms: self.modified_ms, bytes: self.bytes });
+        let file = || (!self.id.is_pending() && !self.importing).then_some(PictureVersion::File { modified_ms: self.modified_ms, bytes: self.bytes });
         self.unsaved_version(unsaved_tabs).or_else(file)
     }
 
@@ -773,7 +773,7 @@ pub struct GalleryDiscardPrompt {
     pub id: u64,
     pub tabs: Vec<(u64, crate::EditorStamp)>,
     pub name: String,
-    pub never_saved: bool,
+    pub kept: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1944,9 +1944,9 @@ impl GalleryState {
         self.copy_file_prompt.take()
     }
 
-    pub fn open_discard_prompt(&mut self, tabs: Vec<(u64, crate::EditorStamp)>, name: String, never_saved: bool) {
+    pub fn open_discard_prompt(&mut self, tabs: Vec<(u64, crate::EditorStamp)>, name: String, kept: bool) {
         self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
-        self.discard_prompt = Some(GalleryDiscardPrompt { id: self.next_prompt_id, tabs, name, never_saved });
+        self.discard_prompt = Some(GalleryDiscardPrompt { id: self.next_prompt_id, tabs, name, kept });
     }
 
     pub fn take_discard_prompt(&mut self, id: u64) -> Option<Vec<(u64, crate::EditorStamp)>> {
@@ -1977,7 +1977,7 @@ impl GalleryState {
                 confirm: GalleryAction::ConfirmDiscard { id: prompt.id },
                 cancel: GalleryAction::CancelDiscard { id: prompt.id },
                 title: localization.format(title, &args),
-                message: if prompt.never_saved { localization.text(MessageId::GALLERY_CONFIRM_DISCARD_NEW).to_string() } else { String::new() },
+                message: localization.text(if prompt.kept { MessageId::DOCUMENTS_DISCARDED_DESCRIPTION } else { MessageId::DOCUMENTS_UNSAVED_DESCRIPTION }).to_string(),
                 confirm_label: localization.text(MessageId::DOCUMENTS_DISCARD).to_string(),
                 cancel_label,
                 destructive: true,

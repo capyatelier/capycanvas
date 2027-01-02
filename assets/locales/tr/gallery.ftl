@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = { $count } çizim kalıcı olarak silinsin mi? B
 gallery-confirm-delete-permanently = “{ $name }” kalıcı olarak silinsin mi? Bu işlem geri alınamaz.
 gallery-confirm-discard = “{ $name }” değişiklikleri atılsın mı?
 gallery-confirm-discard-count = { $count } çizimdeki değişiklikler atılsın mı?
-gallery-confirm-discard-new = Hiç kaydedilmemiş çizimler kapanacak.
 gallery-a11y-drawing = { $name }, { $width } çarpı { $height }
 gallery-a11y-drawing-open = { $name }, { $width } çarpı { $height }, açık
 gallery-a11y-stack = { $name }, { $count } çizim

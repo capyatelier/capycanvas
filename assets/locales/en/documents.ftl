@@ -15,6 +15,7 @@ documents-discarded = Moved “{ $name }” to Recently deleted.
 documents-discarded-count = Moved { $count } drawings to Recently deleted.
 documents-discard-refused = Couldn’t move “{ $name }” to Recently deleted, so it’s still open. { $detail }
 documents-unsaved-description = Changes will be lost if you close without saving.
+documents-discarded-description = Discarded work goes to Recently deleted.
 documents-discard = Discard Changes
 documents-new = New drawing
 documents-open = Open drawing or photo

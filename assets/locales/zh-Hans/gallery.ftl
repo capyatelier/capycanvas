@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = 永久删除 { $count } 幅作品？此操作无
 gallery-confirm-delete-permanently = 永久删除“{ $name }”？此操作无法撤销。
 gallery-confirm-discard = 放弃对“{ $name }”的更改吗？
 gallery-confirm-discard-count = 放弃对 { $count } 幅作品的更改吗？
-gallery-confirm-discard-new = 从未保存过的作品将会关闭。
 gallery-a11y-drawing = { $name }，{ $width } × { $height }
 gallery-a11y-drawing-open = { $name }，{ $width } × { $height }，已打开
 gallery-a11y-stack = { $name }，{ $count } 幅作品

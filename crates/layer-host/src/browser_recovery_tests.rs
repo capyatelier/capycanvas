@@ -1585,7 +1585,7 @@ fn a_discard_leaves_the_drawing_open_or_deleted_with_all_steps_at_every_cut() {
         painter.discard(&mut win, at_ms).unwrap();
         let writes = state.lock().unwrap().disk.writes;
         let [entry] = &discarded(&mut win)[..] else { panic!("one deleted drawing") };
-        assert_eq!((entry.at_ms, entry.size, entry.name.as_deref()), (at_ms, Some([64; 2]), None));
+        assert_eq!((entry.at_ms, entry.size, entry.name.as_deref()), (at_ms, Some([64; 2]), Some("Harbour")));
         assert!(entry.bytes > 0 && win.manifest().drawings.is_empty());
 
         for cut in every_cut(writes) {

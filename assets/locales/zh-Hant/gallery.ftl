@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = 永久刪除 { $count } 件作品？此操作無
 gallery-confirm-delete-permanently = 永久刪除「{ $name }」？此操作無法復原。
 gallery-confirm-discard = 要捨棄對「{ $name }」的變更嗎？
 gallery-confirm-discard-count = 要捨棄對 { $count } 件作品的變更嗎？
-gallery-confirm-discard-new = 從未儲存過的作品將會關閉。
 gallery-a11y-drawing = { $name }，{ $width } × { $height }
 gallery-a11y-drawing-open = { $name }，{ $width } × { $height }，已開啟
 gallery-a11y-stack = { $name }，{ $count } 件作品

@@ -15,6 +15,7 @@ documents-discarded = 已将“{ $name }”移到“最近删除”。
 documents-discarded-count = 已将 { $count } 幅作品移到“最近删除”。
 documents-discard-refused = 无法将“{ $name }”移到“最近删除”，作品仍处于打开状态。{ $detail }
 documents-unsaved-description = 不保存就关闭会丢失更改。
+documents-discarded-description = 放弃的内容会移到“最近删除”。
 documents-discard = 放弃更改
 documents-new = 新建绘画
 documents-open = 打开绘画或照片

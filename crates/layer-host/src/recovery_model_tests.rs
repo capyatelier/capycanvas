@@ -65,6 +65,7 @@ struct WriteCut {
 enum ModelMark {
     Unneeded,
     Saved { file_id: u8, at_ms: u64 },
+    Discarded { at_ms: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -186,6 +187,8 @@ struct CopyDisk {
     visible_retiring: bool,
     durable_retired: bool,
     visible_retired: bool,
+    durable_preview: bool,
+    visible_preview: bool,
     corrupt_durable: bool,
     corrupt_visible: bool,
 }
@@ -203,6 +206,7 @@ impl CopyDisk {
             && self.visible_slots.iter().all(Option::is_none)
             && self.visible_revs == 0
             && !self.visible_retiring
+            && !self.visible_preview
             && !self.corrupt_visible
     }
 
@@ -212,6 +216,7 @@ impl CopyDisk {
                 || self.visible_slots.iter().any(Option::is_some)
                 || self.visible_revs != 0
                 || self.visible_retiring
+                || self.visible_preview
                 || self.corrupt_visible)
     }
 
@@ -231,6 +236,7 @@ impl CopyDisk {
                     let fp = model_fp(file_id);
                     StoreHint::Saved { generation: slot.generation(), at_ms, bytes: fp.bytes, sha256: fp.sha256 }
                 }
+                Some(ModelMark::Discarded { at_ms }) => StoreHint::Discarded { generation: slot.generation(), at_ms },
                 None => StoreHint::Keep,
             },
             Err(_) => StoreHint::Keep,
@@ -999,19 +1005,50 @@ impl ModelEnv {
                 )?;
             }
         }
-        if self.disk.copies[d].visible_revs != 0 || self.disk.copies[d].corrupt_visible {
+        if self.disk.copies[d].visible_revs != 0 || self.disk.copies[d].visible_preview || self.disk.copies[d].corrupt_visible {
             self.do_write(
                 |env| {
                     env.disk.copies[d].visible_revs = 0;
+                    env.disk.copies[d].visible_preview = false;
                     env.disk.copies[d].corrupt_visible = false;
                 },
                 |env| {
                     env.disk.copies[d].durable_revs = 0;
+                    env.disk.copies[d].durable_preview = false;
                     env.disk.copies[d].corrupt_durable = false;
                 },
             )?;
         }
         Ok(())
+    }
+
+    fn write_preview_claimed(&mut self, w: usize, d: usize) -> Result<(), String> {
+        if self.guards[d] != Some(w as u8) {
+            self.note_violation(format!("Preview: w{w} wrote preview to d{d} without guard {:?}", self.guards[d]));
+        }
+        if self.list_gate != Some(w as u8) {
+            self.note_violation(format!("Preview: w{w} wrote preview to d{d} without list gate"));
+        }
+        if !matches!(self.disk.copies[d].store_hint(), StoreHint::Discarded { .. }) {
+            self.note_violation(format!("Preview: w{w} wrote preview to non-discarded d{d}"));
+        }
+        for idx in 0..MAX_WINDOWS {
+            if idx != w && !self.shared_lists { continue; }
+            if self.disk.lists[idx].visible.as_ref().is_some_and(|m| m.drawings.iter().any(|dr| dr.key == DRAW_KEYS[d]))
+                || self.disk.lists[idx].durable.as_ref().is_some_and(|m| m.drawings.iter().any(|dr| dr.key == DRAW_KEYS[d]))
+            {
+                self.note_violation(format!("Preview: w{w} wrote preview to listed d{d}"));
+            }
+        }
+        let before = (self.disk.copies[d].visible_slots.clone(), self.disk.copies[d].durable_slots.clone());
+        let res = self.do_write(
+            |env| env.disk.copies[d].visible_preview = true,
+            |env| env.disk.copies[d].durable_preview = true,
+        );
+        if (self.disk.copies[d].visible_slots.clone(), self.disk.copies[d].durable_slots.clone()) != before {
+            self.note_violation(format!("Preview: w{w} changed head of d{d}"));
+        }
+        res
     }
 }
 
@@ -1105,6 +1142,26 @@ impl SweepTarget for ModelSweepClaim {
             let _guard = self._guard;
             PausePoint::new(self.env.clone(), self.w).await;
             self.env.lock().unwrap().destroy_claimed(self.w, self.d)
+        })
+    }
+
+    fn discarded_at(&self) -> Pending<'_, Result<Option<u64>, String>> {
+        let env = self.env.clone();
+        let (w, d) = (self.w, self.d);
+        Box::pin(async move {
+            PausePoint::new(env.clone(), w).await;
+            let locked = env.lock().unwrap();
+            if locked.app_ended { return Err(APP_ENDED.into()); }
+            Ok(match locked.disk.copies[d].store_hint() { StoreHint::Discarded { at_ms, .. } => Some(at_ms), _ => None })
+        })
+    }
+
+    fn write_preview<'a>(&'a self, _preview: &'a layer_core::package::preview::Preview) -> Pending<'a, Result<(), String>> {
+        let env = self.env.clone();
+        let (w, d) = (self.w, self.d);
+        Box::pin(async move {
+            PausePoint::new(env.clone(), w).await;
+            self.env.lock().unwrap().write_preview_claimed(w, d)
         })
     }
 }
@@ -1433,6 +1490,7 @@ enum BaseAction {
     RunLane(usize),
     FinishReopen(usize, usize, ReopenEnd),
     HoldPicture(usize, usize),
+    WritePreview(usize, usize, u64),
     Quit(usize),
     Sweep(usize),
 }
@@ -1452,6 +1510,7 @@ impl BaseAction {
             | Self::RunLane(w)
             | Self::FinishReopen(w, _, _)
             | Self::HoldPicture(w, _)
+            | Self::WritePreview(w, _, _)
             | Self::Quit(w)
             | Self::Sweep(w) => w,
         }
@@ -1727,6 +1786,7 @@ fn power_outcomes(disk: &Disk) -> Vec<(u8, Disk)> {
         if c.visible_revs != c.durable_revs
             || c.visible_retiring != c.durable_retiring
             || c.visible_retired != c.durable_retired
+            || c.visible_preview != c.durable_preview
             || c.corrupt_visible != c.corrupt_durable
         {
             unflushed.push((2, d, 0));
@@ -1759,11 +1819,13 @@ fn power_outcomes(disk: &Disk) -> Vec<(u8, Disk)> {
                         next.copies[idx].durable_revs = next.copies[idx].visible_revs;
                         next.copies[idx].durable_retiring = next.copies[idx].visible_retiring;
                         next.copies[idx].durable_retired = next.copies[idx].visible_retired;
+                        next.copies[idx].durable_preview = next.copies[idx].visible_preview;
                         next.copies[idx].corrupt_durable = next.copies[idx].corrupt_visible;
                     } else {
                         next.copies[idx].visible_revs = next.copies[idx].durable_revs;
                         next.copies[idx].visible_retiring = next.copies[idx].durable_retiring;
                         next.copies[idx].visible_retired = next.copies[idx].durable_retired;
+                        next.copies[idx].visible_preview = next.copies[idx].durable_preview;
                         next.copies[idx].corrupt_visible = next.copies[idx].corrupt_durable;
                     }
                 }
@@ -2766,6 +2828,17 @@ impl LiveRun {
                     self.windows[w] = Some(win);
                 }
             }
+            BaseAction::WritePreview(w, d, at_ms) => {
+                let Some(win) = self.windows[w].take() else { return };
+                let key = DRAW_KEYS[d];
+                let preview = layer_core::package::preview::Preview::from_rgba([1, 1], vec![10, 20, 30, 255].into()).unwrap();
+                let fut = Box::pin(async move {
+                    let _ = win.write_discarded_preview(key, at_ms, &preview).await;
+                    win
+                });
+                let win = self.poll_with_interleave(w, interleave, trace, fut);
+                self.windows[w] = Some(win);
+            }
             BaseAction::Sweep(w) => {
                 let Some(mut win) = self.windows[w].take() else { return };
                 let fut = Box::pin(async move {
@@ -2868,6 +2941,11 @@ impl LiveRun {
         }
         let listed: BTreeSet<String> = win.manifest().drawings.iter().map(|d| d.key.clone()).collect();
         for d in 0..MAX_DRAWINGS {
+            if let StoreHint::Discarded { at_ms, .. } = env.disk.copies[d].store_hint()
+                && !env.disk.copies[d].visible_preview
+            {
+                actions.push(BaseAction::WritePreview(w, d, at_ms));
+            }
             if let Some(bid) = env.entry_binding[w][d]
                 && env.held_picture[d] != Some(bid)
             {
@@ -2990,6 +3068,7 @@ impl LiveRun {
                                     other,
                                     BaseAction::Start(_)
                                         | BaseAction::RunLane(_)
+                                        | BaseAction::WritePreview(..)
                                         | BaseAction::Quit(_)
                                         | BaseAction::Sweep(_)
                                 ) {
@@ -3929,4 +4008,40 @@ fn stand_in_matches_real_session_stores_with_held_picture() {
     );
     drop((held_picture, session, stores));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn discarded_preview_job_changes_no_head_and_drops_when_gone_or_taken() {
+    let stacks = ModelStacks::from_slices(0x11, &[0x11], &[]);
+    let at_ms = 5_000;
+    let mut disk = Disk::default();
+    let s1 = Slot::new(1, 1, stacks, 0, Some(ModelMark::Discarded { at_ms }));
+    let s2 = Slot::new(2, 1, stacks, 0, Some(ModelMark::Discarded { at_ms }));
+    disk.copies[0].visible_slots = [Some(s2.clone()), Some(s1.clone())];
+    disk.copies[0].durable_slots = [Some(s2), Some(s1)];
+    disk.copies[0].visible_revs = 1u16 << 1;
+    disk.copies[0].durable_revs = 1u16 << 1;
+    let mut oracle = Oracle::default();
+    oracle.drawings[0].written.insert((1, stacks));
+
+    let stats = explore(disk.clone(), oracle.clone(), true, ORPHAN_DEPTH);
+    assert!(stats.states >= 100, "discarded-preview model explored only {} states", stats.states);
+
+    let mut run = LiveRun::new(disk, oracle, true);
+    let mut trace = Vec::new();
+    for step in [
+        Step::Do { action: BaseAction::Start(0), cut: None },
+        Step::Do { action: BaseAction::WritePreview(0, 0, at_ms + 1), cut: None },
+    ] {
+        trace.push(step);
+        run.apply(step, &trace, true);
+    }
+    assert!(!run.env.lock().unwrap().disk.copies[0].visible_preview, "mismatched at_ms drops preview");
+    let before_slots = run.env.lock().unwrap().disk.copies[0].visible_slots.clone();
+    let step = Step::Do { action: BaseAction::WritePreview(0, 0, at_ms), cut: None };
+    trace.push(step);
+    run.apply(step, &trace, true);
+    let env = run.env.lock().unwrap();
+    assert!(env.disk.copies[0].visible_preview && env.disk.copies[0].durable_preview);
+    assert_eq!(env.disk.copies[0].visible_slots, before_slots, "write_preview changes no head");
 }

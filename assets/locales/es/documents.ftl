@@ -15,6 +15,7 @@ documents-discarded = «{ $name }» se ha movido a Eliminados recientemente.
 documents-discarded-count = { $count } dibujos se han movido a Eliminados recientemente.
 documents-discard-refused = No se ha podido mover «{ $name }» a Eliminados recientemente y sigue abierto. { $detail }
 documents-unsaved-description = Los cambios se perderán si cierras sin guardar.
+documents-discarded-description = El trabajo descartado va a Eliminados recientemente.
 documents-discard = Descartar cambios
 documents-new = Dibujo nuevo
 documents-open = Abrir dibujo o foto

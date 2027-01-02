@@ -101,7 +101,6 @@ gallery-confirm-discard-count = { $count ->
     [few] Отбросить изменения в { $count } рисунках?
    *[many] Отбросить изменения в { $count } рисунках?
 }
-gallery-confirm-discard-new = Рисунки, которые ни разу не сохранялись, закроются.
 gallery-a11y-drawing = { $name }, { $width } на { $height }
 gallery-a11y-drawing-open = { $name }, { $width } на { $height }, открыт
 gallery-a11y-stack = { $count ->

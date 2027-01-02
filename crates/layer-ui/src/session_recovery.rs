@@ -147,6 +147,9 @@ fn deserialize_last_export<'de,D:serde::Deserializer<'de>>(deserializer:D)->Resu
     Option::<SessionExport>::deserialize(deserializer)
 }
 impl SessionDocumentState {
+    pub fn name(&self) -> Option<&str> {
+        crate::document_name(self.gallery.as_ref(), self.location.as_ref(), self.unsaved_name.as_deref())
+    }
     fn validate(&self)->Result<(),String> {
         if let Some(location)=&self.location {location.validate().map_err(|_|"Invalid session save destination")?;}
         if let Some(gallery)=&self.gallery {gallery.validate()?;}
@@ -267,10 +270,10 @@ impl SessionRestore {
     }
     pub fn into_copy(mut self,localization:&crate::Localizer)->Self {
         let state=&mut self.state;
-        let mut original=crate::DocumentFileState::localized(localization);
-        (original.location,original.origin,original.unsaved_name)=(state.location.take(),state.gallery.take().unwrap_or_default(),state.unsaved_name.take());
+        let title=state.name().map(str::to_owned).unwrap_or_else(||localization.text(crate::MessageId::DOCUMENTS_UNTITLED).to_string());
+        (state.location,state.gallery,state.unsaved_name)=(None,None,None);
         let named=|stem:&str| {let mut args=crate::FluentArgs::new();args.set("name",stem);localization.format(crate::MessageId::DOCUMENTS_COPY_NAME,&args)};
-        let stem=crate::gallery::naming::truncate_utf8(crate::gallery::capy_file_stem(original.title()),MAX_UNSAVED_NAME_BYTES-named("").len());
+        let stem=crate::gallery::naming::truncate_utf8(crate::gallery::capy_file_stem(&title),MAX_UNSAVED_NAME_BYTES-named("").len());
         state.unsaved_name=Some(named(stem));
         (state.destination,state.doubt,state.last_export,state.saved_checkpoint,state.saved_rasters,state.pending_import_source)=(None,None,None,0,Some(0),None);
         (state.unpublished,state.recovered,state.pending_import,state.pending_import_mark_seen)=(true,false,false,false);
@@ -2562,5 +2565,34 @@ pub(crate) mod tests {
                 assert_eq!(s.engine.document().working.selection.as_ref(), Some(&first_sel));
             }
         }
+    }
+
+    #[test]
+    fn gallery_drawing_without_local_path_uses_one_document_name_for_card_notice_and_restore() {
+        let en = Localizer::shared(UiLanguage::English);
+        let mut s = session(Platform::Android);
+        s.name_new_drawing("Untitled 3");
+        let place = Place::Gallery {
+            reference: crate::gallery::GalleryRef {
+                folder: crate::gallery::FolderId::primary(),
+                entry: crate::gallery::GalleryEntryId::new("Untitled 3.capy").unwrap(),
+            },
+            path: None,
+        };
+        let fp = DestinationFingerprint { bytes: 128, sha256: "a".repeat(64) };
+        let req = s.request_save(false).map(|()| s.state.requests.last().unwrap().id).unwrap();
+        let _ = s.capture_project_save(req).unwrap();
+        s.complete_save(req, Some(place), FileOutcome::Verified(fp), None).unwrap();
+
+        let captured = s.capture_session().unwrap();
+        assert!(captured.state.location.is_none());
+        assert!(captured.state.unsaved_name.is_none());
+        assert!(captured.state.gallery.as_ref().is_some_and(DocumentOrigin::is_gallery));
+        assert_eq!(s.state.document_file.name(), Some("Untitled 3"));
+        assert_eq!(captured.state.name(), Some("Untitled 3"));
+        assert_eq!(crate::document_name(captured.state.gallery.as_ref(), captured.state.location.as_ref(), captured.state.unsaved_name.as_deref()), Some("Untitled 3"));
+
+        let restore = SessionRestore { editor: layer_core::Editor::new(s.engine.document().clone()), state: captured.state, view: None, last_export: None, adoption: None };
+        assert_eq!(restore.into_copy(&en).state.unsaved_name.as_deref(), Some("Untitled 3 copy"));
     }
 }

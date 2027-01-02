@@ -15,6 +15,7 @@ documents-discarded = «{ $name }» è stato spostato in Eliminati di recente.
 documents-discarded-count = { $count } disegni sono stati spostati in Eliminati di recente.
 documents-discard-refused = Impossibile spostare «{ $name }» in Eliminati di recente. Il disegno è ancora aperto. { $detail }
 documents-unsaved-description = Le modifiche andranno perse se chiudi senza salvare.
+documents-discarded-description = Il lavoro scartato va in Eliminati di recente.
 documents-discard = Scarta modifiche
 documents-new = Nuovo disegno
 documents-open = Apri disegno o foto

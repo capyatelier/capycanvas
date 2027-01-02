@@ -2165,22 +2165,26 @@ fn a_drawing_menu_offers_save_and_discard_only_for_unsaved_changes() {
 }
 
 #[test]
-fn the_discard_question_names_one_drawing_or_counts_them_and_mentions_new_ones() {
+fn the_discard_question_names_one_drawing_or_counts_them_and_states_whether_work_is_kept() {
     let en = Localizer::shared(UiLanguage::English);
     let mut state = gallery_with_open_drawings();
     let stamp = crate::EditorStamp { editor: 1, checkpoint: 1, paint: None, undo: vec![0], redo: vec![] };
     let asked = |tabs: &[u64]| tabs.iter().map(|&tab| (tab, stamp.clone())).collect::<Vec<_>>();
-    let ask = |state: &mut GalleryState, tabs: &[u64], never_saved| {
-        state.open_discard_prompt(asked(tabs), "Sky".into(), never_saved);
+    let ask = |state: &mut GalleryState, tabs: &[u64], kept| {
+        state.open_discard_prompt(asked(tabs), "Sky".into(), kept);
         state.view(Default::default(), false, &en).import_file_prompt.unwrap()
     };
-    let one = ask(&mut state, &[2], false);
-    assert_eq!((one.title.as_str(), one.message.as_str()), ("Discard changes to “Sky”?", ""));
+    let one = ask(&mut state, &[2], true);
+    assert_eq!((one.title.as_str(), one.message.as_str()), ("Discard changes to “Sky”?", "Discarded work goes to Recently deleted."));
     assert_eq!((one.confirm_label.as_str(), one.cancel_label.as_str(), one.destructive), ("Discard Changes", "Cancel", true));
     let several = ask(&mut state, &[2, 7], true);
-    assert_eq!((several.title.as_str(), several.message.as_str()), ("Discard changes to 2 drawings?", "Drawings that have never been saved will close."));
+    assert_eq!((several.title.as_str(), several.message.as_str()), ("Discard changes to 2 drawings?", "Discarded work goes to Recently deleted."));
+    let one_lost = ask(&mut state, &[2], false);
+    assert_eq!((one_lost.title.as_str(), one_lost.message.as_str()), ("Discard changes to “Sky”?", "Changes will be lost if you close without saving."));
+    let several_lost = ask(&mut state, &[2, 7], false);
+    assert_eq!((several_lost.title.as_str(), several_lost.message.as_str()), ("Discard changes to 2 drawings?", "Changes will be lost if you close without saving."));
     let GalleryAction::ConfirmDiscard { id: first } = one.confirm else { panic!() };
-    let GalleryAction::CancelDiscard { id } = several.cancel else { panic!() };
+    let GalleryAction::CancelDiscard { id } = several_lost.cancel else { panic!() };
     assert_eq!((state.take_discard_prompt(first), state.take_discard_prompt(id), state.take_discard_prompt(id)), (None, Some(asked(&[2, 7])), None));
 }
 
@@ -2272,4 +2276,12 @@ fn the_compact_more_menu_starts_with_unsaved_and_save_all() {
     assert_eq!(head(&state), (vec![("Unsaved (3)".into(), true), ("Save All".into(), true)], actions.clone(), "Import…".into()));
     state.unsaved_tabs.clear();
     assert_eq!(head(&state), (vec![("Unsaved (0)".into(), true), ("Save All".into(), false)], actions, "Import…".into()));
+}
+
+#[test]
+fn discarded_drawing_card_exposes_a_file_picture_version() {
+    let card = GalleryDrawing::discarded("copy-1", 42_000, "Sketch".into(), Some([512, 512]), 2048);
+    assert!(card.id.is_discarded() && !card.id.has_file());
+    assert_eq!(card.picture_version(&[]), Some(PictureVersion::File { modified_ms: 42_000, bytes: 2048 }));
+    assert_eq!(card.thumb(&[]), Some(GalleryThumb { id: card.id.clone(), version: PictureVersion::File { modified_ms: 42_000, bytes: 2048 } }));
 }

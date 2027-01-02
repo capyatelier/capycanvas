@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = ลบ { $count } ภาพวาดอย่า
 gallery-confirm-delete-permanently = ลบ “{ $name }” อย่างถาวรหรือไม่ การดำเนินการนี้เลิกทำไม่ได้
 gallery-confirm-discard = ทิ้งการเปลี่ยนแปลง “{ $name }” หรือไม่
 gallery-confirm-discard-count = ทิ้งการเปลี่ยนแปลงของ { $count } ภาพวาดหรือไม่
-gallery-confirm-discard-new = ภาพวาดที่ยังไม่เคยบันทึกจะถูกปิด
 gallery-a11y-drawing = { $name }, { $width } คูณ { $height }
 gallery-a11y-drawing-open = { $name }, { $width } คูณ { $height }, เปิดอยู่
 gallery-a11y-stack = { $name }, { $count } ภาพวาด

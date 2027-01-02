@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = Hapus permanen { $count } gambar? Tindakan ini t
 gallery-confirm-delete-permanently = Hapus permanen “{ $name }”? Tindakan ini tidak dapat dibatalkan.
 gallery-confirm-discard = Buang perubahan pada “{ $name }”?
 gallery-confirm-discard-count = Buang perubahan pada { $count } gambar?
-gallery-confirm-discard-new = Gambar yang belum pernah disimpan akan ditutup.
 gallery-a11y-drawing = { $name }, { $width } kali { $height }
 gallery-a11y-drawing-open = { $name }, { $width } kali { $height }, terbuka
 gallery-a11y-stack = { $name }, { $count } gambar

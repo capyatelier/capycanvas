@@ -14,6 +14,7 @@ documents-discarded = “{ $name }” 작품을 최근 삭제된 항목으로 �
 documents-discarded-count = 작품 { $count }개를 최근 삭제된 항목으로 옮겼습니다.
 documents-discard-refused = “{ $name }” 작품을 최근 삭제된 항목으로 옮길 수 없어 아직 열려 있습니다. { $detail }
 documents-unsaved-description = 저장하지 않고 닫으면 변경 내용이 사라집니다.
+documents-discarded-description = 버린 작업은 최근 삭제된 항목으로 이동합니다.
 documents-discard = 변경 내용 버리기
 documents-new = 새 그림
 documents-open = 그림 또는 사진 열기

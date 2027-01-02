@@ -25,6 +25,7 @@ documents-discarded-count = { $count } gambar dipindahkan ke Baru saja dihapus.
 documents-discard-refused = “{ $name }” tidak dapat dipindahkan ke Baru saja dihapus dan masih terbuka. { $detail }
 
 documents-unsaved-description = Perubahan akan hilang jika ditutup tanpa disimpan.
+documents-discarded-description = Karya yang dibuang masuk ke Baru saja dihapus.
 
 documents-discard = Buang Perubahan
 

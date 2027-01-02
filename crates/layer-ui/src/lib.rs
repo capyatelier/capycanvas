@@ -287,7 +287,7 @@ pub use session::{
     AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, clipboard_placed_document, ClipboardCapture, CloseDecision,
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, PlacedItem, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
-    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
+    ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, document_name, EffectAction, FilterCategoryChoice, pending_close_confirm,
     FilterPickerAction, FilterPickerState, FilterScope, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, FontRowView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius, new_drawing, new_document_spec,
 };

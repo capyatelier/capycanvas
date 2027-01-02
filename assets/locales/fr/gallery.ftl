@@ -97,7 +97,6 @@ gallery-confirm-empty-deleted = { $count ->
 gallery-confirm-delete-permanently = Supprimer définitivement « { $name } » ? Cette action est irréversible.
 gallery-confirm-discard = Abandonner les modifications de « { $name } » ?
 gallery-confirm-discard-count = Abandonner les modifications de { $count } dessins ?
-gallery-confirm-discard-new = Les dessins qui n’ont jamais été enregistrés seront fermés.
 gallery-a11y-drawing = { $name }, { $width } par { $height }
 gallery-a11y-drawing-open = { $name }, { $width } par { $height }, ouvert
 gallery-a11y-stack = { $count ->

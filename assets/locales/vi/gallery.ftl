@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = Xóa vĩnh viễn { $count } bản vẽ? Không 
 gallery-confirm-delete-permanently = Xóa vĩnh viễn “{ $name }”? Không thể hoàn tác thao tác này.
 gallery-confirm-discard = Bỏ thay đổi của “{ $name }”?
 gallery-confirm-discard-count = Bỏ thay đổi của { $count } bản vẽ?
-gallery-confirm-discard-new = Các bản vẽ chưa từng được lưu sẽ đóng lại.
 gallery-a11y-drawing = { $name }, { $width } nhân { $height }
 gallery-a11y-drawing-open = { $name }, { $width } nhân { $height }, đang mở
 gallery-a11y-stack = { $name }, { $count } bản vẽ

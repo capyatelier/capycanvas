@@ -14,6 +14,7 @@ documents-discarded = 「{ $name }」を「最近削除した項目」に移動�
 documents-discarded-count = { $count } 点の作品を「最近削除した項目」に移動しました。
 documents-discard-refused = 「{ $name }」を「最近削除した項目」に移動できませんでした。作品は開いたままです。{ $detail }
 documents-unsaved-description = 保存せずに閉じると、変更は失われます。
+documents-discarded-description = 破棄した作業は「最近削除した項目」に移動します。
 documents-discard = 変更を破棄
 documents-new = 新規作品
 documents-open = 作品または写真を開く

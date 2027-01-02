@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = 작품 { $count }개를 영구 삭제할까요? 
 gallery-confirm-delete-permanently = “{ $name }”을(를) 영구 삭제할까요? 되돌릴 수 없습니다.
 gallery-confirm-discard = “{ $name }”의 변경 내용을 버릴까요?
 gallery-confirm-discard-count = 작품 { $count }개의 변경 내용을 버릴까요?
-gallery-confirm-discard-new = 한 번도 저장하지 않은 작품은 닫힙니다.
 gallery-a11y-drawing = { $name }, { $width } × { $height }
 gallery-a11y-drawing-open = { $name }, { $width } × { $height }, 열림
 gallery-a11y-stack = { $name }, 작품 { $count }개

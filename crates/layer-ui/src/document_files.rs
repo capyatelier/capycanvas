@@ -157,10 +157,18 @@ impl DocumentFileState {
     pub fn title(&self) -> &str { self.name().unwrap_or(&self.untitled) }
 
     pub fn name(&self) -> Option<&str> {
-        match &self.origin {
-            DocumentOrigin::Gallery { entry, .. } => Some(crate::gallery::capy_file_stem(entry.file_name())),
-            _ => self.location.as_ref().map(|location| location.name.as_str()).or(self.unsaved_name.as_deref()),
-        }
+        document_name(Some(&self.origin), self.location.as_ref(), self.unsaved_name.as_deref())
+    }
+}
+
+pub fn document_name<'a>(
+    origin: Option<&'a DocumentOrigin>,
+    location: Option<&'a DocumentLocation>,
+    unsaved_name: Option<&'a str>,
+) -> Option<&'a str> {
+    match origin {
+        Some(DocumentOrigin::Gallery { entry, .. }) => Some(crate::gallery::capy_file_stem(entry.file_name())),
+        _ => location.map(|location| location.name.as_str()).or(unsaved_name),
     }
 }
 

@@ -59,7 +59,7 @@ struct GalleryTexture {
 struct PlannedThumb { thumb: GalleryThumb, rank: usize }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ThumbJob { rank: usize, upload: bool, write_disk: bool }
+pub(crate) struct ThumbJob { pub(super) rank: usize, pub(super) upload: bool, pub(super) write_disk: bool }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ThumbDiskState { #[default] Open, Full(u64), Failed }
@@ -96,7 +96,7 @@ fn thumb_bound(count: usize) -> u32 {
     side
 }
 
-fn fit_thumb(thumb: GalleryDecodedThumb, bound: u32) -> Option<GalleryDecodedThumb> {
+pub(super) fn fit_thumb(thumb: GalleryDecodedThumb, bound: u32) -> Option<GalleryDecodedThumb> {
     if thumb.width.max(thumb.height) <= bound {
         return Some(thumb);
     }
@@ -118,9 +118,9 @@ fn thumb_key(thumb: &GalleryThumb) -> (u64, u64) {
 }
 
 pub(crate) struct LoadedThumb {
-    pixels: Option<GalleryDecodedThumb>,
-    cache: Option<ThumbImage>,
-    size: Option<[u32; 2]>,
+    pub(super) pixels: Option<GalleryDecodedThumb>,
+    pub(super) cache: Option<ThumbImage>,
+    pub(super) size: Option<[u32; 2]>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -223,6 +223,7 @@ pub(crate) enum GalleryDone {
         write: ThumbCacheWrite,
         used: u64,
     },
+    DiscardedPreviewRendered { key: String, at_ms: u64, preview: Preview },
     Opened {
         ticket: OpenTicket,
         target: GalleryRef,
@@ -749,10 +750,12 @@ impl OwnerGallery {
             d.id == thumb.id && d.thumb(&self.state.unsaved_tabs).as_ref() == Some(thumb) && cloud_state_allows_read(d.cloud)
         }) || self.state.importables.iter().any(|f| {
             f.id == thumb.id && f.thumb().as_ref() == Some(thumb) && cloud_state_allows_read(f.cloud)
+        }) || self.state.discarded.iter().flatten().flatten().any(|d| {
+            d.id == thumb.id && d.thumb(&self.state.unsaved_tabs).as_ref() == Some(thumb)
         }))
     }
 
-    fn plan_gallery_thumbs(&mut self, requests: Option<&[GalleryThumb]>) {
+    pub(super) fn plan_gallery_thumbs(&mut self, requests: Option<&[GalleryThumb]>) {
         if let Some(requests) = requests {
             let previous = std::mem::take(&mut self.wanted_thumbs);
             self.pending_thumbs.clear();
@@ -948,7 +951,8 @@ impl OwnerGallery {
     fn sync_ref_keys<'a>(&mut self, tab_ref: impl Fn(u64) -> Option<GalleryRef>, active_writes: impl Iterator<Item = &'a super::requests::ActiveGallerySave> + Clone) {
         let listed: Vec<GalleryRef> = self.state.drawings.iter().map(|d| d.id.clone())
             .chain(self.state.pending_drawings.iter().map(|d| d.id.clone()))
-            .chain(self.state.importables.iter().map(|f| f.id.clone())).collect();
+            .chain(self.state.importables.iter().map(|f| f.id.clone()))
+            .chain(self.state.discarded.iter().flatten().flatten().map(|d| d.id.clone())).collect();
         for reference in &listed {
             if !self.ref_keys.contains_key(reference) { let k = self.alloc_drawing_key(); Arc::make_mut(&mut self.ref_keys).insert(reference.clone(), k); }
         }
@@ -2658,8 +2662,9 @@ impl OwnerRuntime {
     }
 
     pub(super) fn fill_gallery_thumbs(&mut self) {
+        let ending = self.window_ends();
         let can_fill = self.gallery.is_gallery_screen() && !self.backgrounded
-            && self.gallery.opening_target.is_none();
+            && self.gallery.opening_target.is_none() && !ending;
         if can_fill { self.render_tab_picture(); }
         let gallery = &mut self.gallery;
         let (Some(lane), Some(backend)) = (gallery.lane.clone(), gallery.backend.clone()) else { return };
@@ -2667,7 +2672,10 @@ impl OwnerRuntime {
         let disk = gallery.thumb_disk.refresh(backend.thumbnail_cache_bytes().map(|(u, _)| u));
         while let Some(front) = gallery.pending_thumbs.front() {
             let is_fill = front.rank > 0;
-            if (is_fill && (!gallery.in_flight_thumbs.is_empty() || !can_fill)) || (!is_fill && gallery.in_flight_thumbs.len() >= THUMB_JOBS) {
+            if (is_fill && (!gallery.in_flight_thumbs.is_empty() || !can_fill))
+                || (!is_fill && gallery.in_flight_thumbs.len() >= THUMB_JOBS)
+                || (ending && front.thumb.id.is_discarded())
+            {
                 break;
             }
             let PlannedThumb { thumb, rank } = gallery.pending_thumbs.pop_front().unwrap();
@@ -2675,17 +2683,25 @@ impl OwnerRuntime {
             let Some((modified_ms, bytes)) = thumb.version.file() else { continue };
             if gallery.state.unavailable_thumbs.get(&thumb.id) == Some(&thumb.version) { continue; }
             let on_gpu = gallery.uploaded_thumbs.get(&key).is_some_and(|t| t.stamp == stamp && t.edge <= bound);
+            let discarded = thumb.id.is_discarded();
             let (upload, write_disk) = if !is_fill {
                 if on_gpu { continue; }
-                (true, true)
+                (true, !discarded)
             } else {
                 if !gallery.is_live_thumb(&thumb, self.requests.gallery_writes_to(&thumb.id)) || gallery.wanted_thumbs.get(&key) == Some(&stamp) { continue; }
-                let on_disk = backend.thumbnail_cache_has(&thumb.id, modified_ms, bytes);
+                let on_disk = discarded || backend.thumbnail_cache_has(&thumb.id, modified_ms, bytes);
                 if matches!(disk, ThumbDiskState::Full(_)) && !on_disk { continue; }
                 let (upload, write_disk) = (!on_gpu && gallery.can_upload_rank(key, rank, 1, bound), !on_disk && disk == ThumbDiskState::Open);
                 if !upload && !write_disk { continue; }
                 (upload, write_disk)
             };
+            if discarded {
+                let Some(recovery) = self.recovery.as_mut().filter(|r| r.is_ready()) else { continue };
+                let Some(entry) = recovery.discarded_entry(&thumb.id).cloned() else { continue };
+                if !gallery.in_flight_thumbs.insert((key, stamp, bound)) { continue; }
+                recovery.read_discarded_preview(entry, thumb, bound, ThumbJob { rank, upload, write_disk: false });
+                continue;
+            }
             if !gallery.in_flight_thumbs.insert((key, stamp, bound)) { continue; }
             let job = ThumbJob { rank, upload, write_disk };
             let (backend, owner, id) = (backend.clone(), gallery.owner.clone(), thumb.id.clone());
@@ -2783,7 +2799,7 @@ impl OwnerRuntime {
         if job.rank == 0 { self.wants_thumb(thumb, bound) } else { self.gallery.is_live_thumb(thumb, self.requests.gallery_writes_to(&thumb.id)) }
     }
 
-    fn finish_gallery_thumb(&mut self, thumb: GalleryThumb, bound: u32, job: ThumbJob, result: Option<LoadedThumb>) {
+    pub(super) fn finish_gallery_thumb(&mut self, thumb: GalleryThumb, bound: u32, job: ThumbJob, result: Option<LoadedThumb>) {
         let (key, stamp) = thumb_key(&thumb);
         self.gallery.in_flight_thumbs.remove(&(key, stamp, bound));
         if self.accepts_thumb(&thumb, bound, job) {
@@ -2826,6 +2842,16 @@ impl OwnerRuntime {
                 }
             }
         }
+        self.fill_gallery_thumbs();
+    }
+
+    pub(super) fn retry_discarded_thumb(&mut self, id: &GalleryRef) {
+        self.gallery.state.unavailable_thumbs.remove(id);
+        if let Some(thumb) = self.gallery.state.discarded.iter().flatten().flatten().find(|d| &d.id == id).and_then(|d| d.thumb(&self.gallery.state.unsaved_tabs)) {
+            let (key, stamp) = thumb_key(&thumb);
+            if self.gallery.wanted_thumbs.get(&key) == Some(&stamp) { self.gallery.pending_thumbs.push_back(PlannedThumb { thumb, rank: 0 }); }
+        }
+        self.gallery.plan_gallery_thumbs(None);
         self.fill_gallery_thumbs();
     }
 
@@ -3709,11 +3735,10 @@ impl OwnerRuntime {
     fn discard_gallery_changes(&mut self, targets: Vec<GalleryRef>) {
         let asked: Vec<_> = self.gallery.state.unsaved_drawings().filter(|drawing| targets.contains(&drawing.id)).filter_map(|drawing| {
             let (tab, session) = (drawing.open_tab?, self.drawing_tabs.session_for(&self.session, drawing.open_tab?)?);
-            Some(((tab, session.editor_stamp()), !drawing.id.has_file() && session.state().document_file.location.is_none()))
+            Some((tab, session.editor_stamp()))
         }).collect();
-        let Some(&((first, _), _)) = asked.first() else { return };
-        let never_saved = asked.iter().any(|(_, never_saved)| *never_saved);
-        self.gallery.state.open_discard_prompt(asked.into_iter().map(|(asked, _)| asked).collect(), self.drawing_title(first), never_saved);
+        let Some(&(first, _)) = asked.first() else { return };
+        self.gallery.state.open_discard_prompt(asked, self.drawing_title(first), self.discards_kept());
         self.publish_gallery_snapshot();
     }
 
@@ -4260,7 +4285,7 @@ impl OwnerRuntime {
                     || self.gallery.state.importables.iter().any(|f| prev_imp.get(&f.id).is_some_and(|&p| p != (f.modified_ms, f.bytes)));
                 if any_changed { self.gallery.thumb_disk.reopen_if_full(); }
                 let state = &self.gallery.state;
-                let cards = state.drawings.iter().chain(&state.pending_drawings).chain(state.unsaved_tabs.iter().map(|tab| &tab.card));
+                let cards = state.drawings.iter().chain(&state.pending_drawings).chain(state.unsaved_tabs.iter().map(|tab| &tab.card)).chain(state.discarded.iter().flatten().flatten());
                 let live_thumbs: HashMap<u64, u64> = cards.filter_map(|card| card.thumb(&state.unsaved_tabs))
                     .chain(state.importables.iter().filter_map(|file| file.thumb())).map(|thumb| thumb_key(&thumb)).collect();
                 self.gallery.uploaded_thumbs.retain(|key, texture| {
@@ -4279,7 +4304,7 @@ impl OwnerRuntime {
                         && !self.requests.gallery_writes_key(key)
                     { self.gallery.paper_colors.remove(&key); }
                 }
-                for (id, version) in std::mem::take(&mut self.gallery.state.unavailable_thumbs) {
+                for (id, version) in self.gallery.state.unavailable_thumbs.extract_if(.., |id, _| !id.is_discarded()) {
                     let thumb = GalleryThumb { id, version };
                     let (key, stamp) = thumb_key(&thumb);
                     if self.gallery.wanted_thumbs.get(&key) == Some(&stamp) {
@@ -4348,6 +4373,7 @@ impl OwnerRuntime {
             }
             GalleryDone::ThumbnailDecoded { thumb, bound, job, result } => self.finish_gallery_thumb(thumb, bound, job, result),
             GalleryDone::ThumbnailCached { write, used } => self.gallery.thumb_disk.note(write, used),
+            GalleryDone::DiscardedPreviewRendered { key, at_ms, preview } => self.write_discarded_preview(key, at_ms, preview),
             GalleryDone::Opened { ticket, .. } | GalleryDone::OpenChecked { ticket, .. }
                 if !self.gallery.matches_opening(ticket) => {}
             GalleryDone::Opened { ticket, target, reload, open_report, result } => match result {
@@ -27845,7 +27871,7 @@ mod tests {
             let (tab, file) = create_changed_drawing(&mut owner, "Sketch");
             open_unsaved(&mut owner);
             let question = ask_to_discard(&mut owner, vec![file.clone()]);
-            assert_eq!((question.title.as_str(), question.message.as_str()), ("Discard changes to “Sketch”?", ""));
+            assert_eq!((question.title.as_str(), question.message.as_str()), ("Discard changes to “Sketch”?", "Discarded work goes to Recently deleted."));
             owner.dispatch(UiAction::Gallery { action: question.cancel });
             assert!(settle_until(&mut owner, |o| settled(o) && o.runtime().snapshot.gallery.import_file_prompt.is_none()));
             assert_eq!(unsaved_cards(&owner, &[tab]), std::slice::from_ref(&file), "Cancel changes nothing");
@@ -27886,9 +27912,15 @@ mod tests {
         assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == middle));
         let (tabs, before) = ([first, middle, outside], [first, middle, outside].map(|tab| layers_of(&owner, tab)));
         open_unsaved(&mut owner);
+        let one_target = unsaved_cards(&owner, &[first]);
+        let one = ask_to_discard(&mut owner, one_target);
+        assert_eq!((one.title.as_str(), one.message.as_str()), ("Discard changes to “Sketch”?", "Discarded work goes to Recently deleted."));
+        assert!(owner.runtime().snapshot.discards_kept);
+        owner.dispatch(UiAction::Gallery { action: one.cancel });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.import_file_prompt.is_none()));
         let targets = unsaved_cards(&owner, &tabs);
         let question = ask_to_discard(&mut owner, targets);
-        assert_eq!((question.title.as_str(), question.message.as_str()), ("Discard changes to 3 drawings?", "Drawings that have never been saved will close."));
+        assert_eq!((question.title.as_str(), question.message.as_str()), ("Discard changes to 3 drawings?", "Discarded work goes to Recently deleted."));
         let (switches, notice) = (spawns(&owner), owner.session().last_notice_id());
         owner.hold_lane("capy-recovery", true);
         owner.dispatch(UiAction::Gallery { action: question.confirm });
@@ -28107,12 +28139,295 @@ mod tests {
         open_unsaved(&mut owner);
         let targets = unsaved_cards(&owner, &tabs);
         let question = ask_to_discard(&mut owner, targets);
+        assert_eq!((question.title.as_str(), question.message.as_str()), ("Discard changes to 2 drawings?", "Changes will be lost if you close without saving."));
+        assert!(!owner.runtime().snapshot.discards_kept);
         let notice = owner.session().last_notice_id();
         owner.dispatch(UiAction::Gallery { action: question.confirm });
         assert!(settle_until(&mut owner, |o| settled(o) && o.runtime().is_canvas_idle()), "{:?}", owner.host_error());
         assert_eq!((owner.host_error(), owner.session().last_notice_id()), (None, notice), "no error, and no Undo that could bring nothing back");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gallery_drawing_saved_without_a_local_path_keeps_its_name_in_recently_deleted_and_restore() {
+        let (dir, _roots, mut owner) = launched("gallery-discard-no-local-path-name");
+        create_unsaved_drawing(&mut owner, "Untitled 3", 1);
+        let place = Place::Gallery {
+            reference: GalleryRef {
+                folder: FolderId::primary(),
+                entry: layer_ui::gallery::GalleryEntryId::new("Untitled 3.capy").unwrap(),
+            },
+            path: None,
+        };
+        let fp = DestinationFingerprint { bytes: 128, sha256: "b".repeat(64) };
+        let req = {
+            let s = &mut owner.app_mut().rt.session;
+            s.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+            let id = s.state().requests.last().unwrap().id;
+            let _ = s.capture_project_save(id).unwrap();
+            s.complete_save(id, Some(place), FileOutcome::Verified(fp), None).unwrap();
+            id
+        };
+        let _ = req;
+        assert!(owner.session().state().document_file.location.is_none());
+        assert!(owner.session().state().document_file.unsaved_name.is_none());
+        change(&mut owner);
+        close_and_discard(&mut owner);
+        assert!(settle_until(&mut owner, |o| settled(o) && recently_deleted(o) == [("Untitled 3".to_owned(), true)]), "{:?} {:?}", recently_deleted(&owner), owner.host_error());
+        assert_eq!(owner.notice().as_deref(), Some("Moved “Untitled 3” to Recently deleted."));
+
+        let card = trash_cards(&owner).pop().unwrap();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Restore { targets: vec![card.id] } });
+        assert!(settle_until(&mut owner, |o| settled(o) && recently_deleted(o).is_empty() && o.runtime().drawing_tabs.order().len() == 1));
+        assert_eq!(owner.session().state().document_file.title(), "Untitled 3 copy");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarded_cards_show_their_preview_reask_when_written_late_and_handle_missing_or_damaged_copies() {
+        let (dir, roots, mut owner) = launched("gallery-discard-preview");
+        owner.app_mut().rt.gallery.snapshot_gpu = Some(layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap().snapshot_gpu());
+        create_unsaved_drawing(&mut owner, "Old", 1);
+        create_unsaved_drawing(&mut owner, "Damaged", 1);
+        for count in 1..=2 {
+            close_and_discard(&mut owner);
+            assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == count), "count {count}: {:?}", owner.host_error());
+        }
+        let store_dir = |key: &str| roots.sessions().join("packed").join(key);
+        let initial_keys: Vec<String> = trash_cards(&owner).iter()
+            .map(|c| owner.runtime().recovery.as_ref().unwrap().discarded_entry(&c.id).unwrap().key.clone())
+            .collect();
+        assert!(settle_until(&mut owner, |o| settled(o) && initial_keys.iter().all(|k| store_dir(k).join("preview.png").is_file())), "initial discarded previews written");
+
+        owner.hold_lane("capy-discard-preview", true);
+        create_unsaved_drawing(&mut owner, "Late", 1);
+        close_and_discard(&mut owner);
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 3), "{:?}", owner.host_error());
+
+        let cards = trash_cards(&owner);
+        let by_name = |name: &str| cards.iter().find(|c| c.name == name).unwrap().clone();
+        let (late, old, damaged) = (by_name("Late"), by_name("Old"), by_name("Damaged"));
+        let entry_of = |id: &GalleryRef| owner.runtime().recovery.as_ref().unwrap().discarded_entry(id).unwrap().clone();
+        let (old_entry, damaged_entry) = (entry_of(&old.id), entry_of(&damaged.id));
+        std::fs::remove_file(store_dir(&old_entry.key).join("preview.png")).unwrap();
+        std::fs::write(store_dir(&damaged_entry.key).join("preview.png"), b"\x89PNG\r\n\x1a\nbroken").unwrap();
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
+        assert!(settle_until(&mut owner, |o| settled(o) && o.runtime().gallery.state.route == GalleryRoute::Trash));
+
+        let thumbs: Arc<[GalleryThumb]> = [&late, &old, &damaged].into_iter().map(|c| c.thumb(&[]).unwrap()).collect();
+        owner.send(OwnerMsg::RequestGalleryThumbs(Arc::clone(&thumbs)));
+        assert!(settle_until(&mut owner, |o| {
+            settled(o)
+                && o.runtime().gallery.in_flight_thumbs.is_empty()
+                && o.runtime().gallery.pending_thumbs.is_empty()
+                && [&late, &old, &damaged].iter().all(|c| o.runtime().gallery.state.unavailable_thumbs.contains_key(&c.id))
+        }));
+        for card in [&late, &old, &damaged] {
+            let key = layer_ui_app::gallery_thumb_key(&card.id);
+            assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&key), "{} should start blank", card.name);
+            assert!(owner.runtime().gallery.state.unavailable_thumbs.contains_key(&card.id));
+        }
+
+        owner.hold_lane("capy-discard-preview", false);
+        let late_key = layer_ui_app::gallery_thumb_key(&late.id);
+        assert!(settle_until(&mut owner, |o| settled(o) && o.runtime().gallery.uploaded_thumbs.contains_key(&late_key)), "writing preview late re-asks for the card");
+        assert!(!owner.runtime().gallery.state.unavailable_thumbs.contains_key(&late.id));
+        assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&old.id)));
+        assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&damaged.id)));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Restore { targets: vec![damaged.id.clone()] } });
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 2));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeletePermanently { targets: vec![old.id.clone()] } });
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 1));
+
+        drop(owner);
+        let mut reopened = launch_with_recovery(&roots, &dir.join("documents"), false);
+        reveal_launch(&mut reopened);
+        assert!(settle_until(&mut reopened, |o| settled(o) && trash_cards(o).len() == 1));
+        let card = trash_cards(&reopened).pop().unwrap();
+        assert_eq!(card.name, "Late");
+        reopened.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        reopened.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
+        reopened.send(OwnerMsg::RequestGalleryThumbs(Arc::from([card.thumb(&[]).unwrap()])));
+        let key = layer_ui_app::gallery_thumb_key(&card.id);
+        assert!(settle_until(&mut reopened, |o| settled(o) && o.runtime().gallery.uploaded_thumbs.contains_key(&key)), "preview survives restart without any live canvas");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_restore_delete_and_close_never_wait_for_the_preview_lane() {
+        let (dir, _roots, mut owner) = launched("gallery-discard-preview-held");
+        owner.app_mut().rt.gallery.snapshot_gpu = Some(layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap().snapshot_gpu());
+        owner.park_lane_async("capy-discard-preview");
+        create_unsaved_drawing(&mut owner, "RestoreMe", 1);
+        create_unsaved_drawing(&mut owner, "DeleteMe", 1);
+        for count in 1..=2 {
+            close_and_discard(&mut owner);
+            assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == count), "{:?}", owner.host_error());
+        }
+        let cards = trash_cards(&owner);
+        let restore_card = cards.iter().find(|c| c.name == "RestoreMe").unwrap().clone();
+        let delete_card = cards.iter().find(|c| c.name == "DeleteMe").unwrap().clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Restore { targets: vec![restore_card.id] } });
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 1 && o.runtime().drawing_tabs.order().len() == 1));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeletePermanently { targets: vec![delete_card.id] } });
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).is_empty()));
+        owner.send(OwnerMsg::SessionShutdown);
+        assert!(settle_until(&mut owner, closed), "session end must not wait for a stuck preview lane");
+        assert_eq!(owner.drop_parked_lane_async("capy-discard-preview"), 2);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_hundred_slow_discarded_previews_never_hold_up_copies_or_closing() {
+        use layer_core::package::session_store::{CopyOffer, Refusal};
+        use layer_host::recovery::{Capture, Discarded, Pending, RecoverySession, ReopenQuery, Reopened, Restored};
+        use layer_ui::session_recovery::{CHECKPOINT_INTERVAL_MS, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing};
+        use std::sync::atomic::AtomicUsize;
+
+        struct PermitGate { state: std::sync::Mutex<(usize, Option<std::task::Waker>, bool)> }
+        impl PermitGate {
+            fn new() -> Self { Self { state: std::sync::Mutex::new((0, None, false)) } }
+            fn release(&self, permits: usize) {
+                let mut g = self.state.lock().unwrap();
+                g.0 += permits;
+                if let Some(w) = g.1.take() { w.wake(); }
+            }
+            fn close(&self) {
+                let mut g = self.state.lock().unwrap();
+                g.2 = true;
+                if let Some(w) = g.1.take() { w.wake(); }
+            }
+            async fn take(&self) -> bool {
+                std::future::poll_fn(|cx| {
+                    let mut g = self.state.lock().unwrap();
+                    if g.2 { return std::task::Poll::Ready(false); }
+                    if g.0 > 0 { g.0 -= 1; return std::task::Poll::Ready(true); }
+                    g.1 = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                }).await
+            }
+        }
+
+        struct SlowDiscardedPreviews {
+            inner: Box<dyn RecoverySession>,
+            entries: Vec<Discarded>,
+            started: Arc<AtomicUsize>,
+            gate: Arc<PermitGate>,
+            preview: Preview,
+        }
+        impl RecoverySession for SlowDiscardedPreviews {
+            fn stores(&self) -> &layer_host::session_stores::SessionStores { self.inner.stores() }
+            fn active_key(&self) -> Option<String> { self.inner.active_key() }
+            fn saved_keys(&self) -> Vec<String> { self.inner.saved_keys() }
+            fn next(&self, live: &[&str]) -> RecoveryStep { self.inner.next(live) }
+            fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { self.inner.begin(key) }
+            fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, Refusal>> { self.inner.restore(ticket) }
+            fn copy<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<Box<layer_ui::SessionRestore>, String>> { self.inner.copy(key) }
+            fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, Refusal>) -> Pending<'a, Result<(), String>> { self.inner.end(ticket, result) }
+            fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { self.inner.end_unsaved(ticket) }
+            fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>> { self.inner.choose(key, choice) }
+            fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> { self.inner.checkpoint(live, active, clean_exit, captures) }
+            fn close<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<(), String>> { self.inner.close(key) }
+            fn discarded(&mut self) -> Pending<'_, Result<Vec<Discarded>, String>> { Box::pin(std::future::ready(Ok(self.entries.clone()))) }
+            fn read_discarded_preview<'a>(&'a mut self, _entry: &'a Discarded) -> Pending<'a, Result<Option<Preview>, String>> {
+                let (started, gate, preview) = (self.started.clone(), self.gate.clone(), self.preview.clone());
+                Box::pin(async move {
+                    started.fetch_add(1, Ordering::AcqRel);
+                    Ok(gate.take().await.then_some(preview))
+                })
+            }
+            fn restore_discarded<'a>(&'a mut self, entry: &'a Discarded, id: u64, agreed: Option<CopyOffer>, localizer: &'a layer_ui::Localizer) -> Pending<'a, Result<SessionDrawing, Refusal>> { self.inner.restore_discarded(entry, id, agreed, localizer) }
+            fn settle<'a>(&'a mut self, report: Option<&'a str>) -> Pending<'a, Result<Option<String>, String>> { self.inner.settle(report) }
+            fn reopen<'a>(&'a mut self, query: ReopenQuery) -> Pending<'a, Option<Reopened>> { self.inner.reopen(query) }
+            fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>> { self.inner.discard_set_aside(list) }
+            fn set_put_away_cutoff(&mut self, cutoff: u64) { self.inner.set_put_away_cutoff(cutoff); }
+            fn set_sweep_yield(&mut self, counter: Arc<AtomicUsize>) { self.inner.set_sweep_yield(counter); }
+            fn take_warnings(&mut self) -> Vec<String> { self.inner.take_warnings() }
+        }
+
+        let (dir, _roots, mut owner) = launched("gallery-200-slow-previews");
+        create_unsaved_drawing(&mut owner, "Seed", 1);
+        close_and_discard(&mut owner);
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 1));
+        let template = owner.runtime().recovery.as_ref().unwrap().discarded_entry(&trash_cards(&owner)[0].id).unwrap().clone();
+        let work_tab = create_unsaved_drawing(&mut owner, "Work", 1);
+        assert!(!owner.runtime().recovery.as_ref().unwrap().is_current(work_tab, &owner.session().session_stamp()));
+
+        let entries: Vec<Discarded> = (0..200u64).map(|i| {
+            let mut e = template.clone();
+            e.key = format!("card-{i:03}");
+            e.at_ms = 1_700_000_000_000 + i;
+            e.name = Some(format!("Card {i:03}"));
+            e
+        }).collect();
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(PermitGate::new());
+        struct CloseGate(Arc<PermitGate>);
+        impl Drop for CloseGate { fn drop(&mut self) { self.0.close(); } }
+        let _close_gate = CloseGate(gate.clone());
+        let preview = Preview::from_rgba([8, 8], [180, 90, 60, 255].repeat(64).into()).unwrap();
+        let recovery = owner.runtime().recovery.as_ref().unwrap();
+        let inner = recovery.take_window().unwrap();
+        recovery.replace_window(Box::new(SlowDiscardedPreviews { inner, entries, started: started.clone(), gate: gate.clone(), preview }));
+
+        owner.app_mut().rt.list_discarded();
+        assert!(settle_until(&mut owner, |o| settled(o) && trash_cards(o).len() == 200));
+        let thumbs: Arc<[GalleryThumb]> = trash_cards(&owner).iter().map(|c| c.thumb(&[]).unwrap()).collect();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
+        assert!(settle_until(&mut owner, |o| settled(o) && o.runtime().gallery.state.route == GalleryRoute::Trash));
+        owner.send(OwnerMsg::RequestGalleryThumbs(thumbs));
+        assert!(settle_until(&mut owner, |_| started.load(Ordering::Acquire) >= 1));
+
+        owner.clock.advance_ms(CHECKPOINT_INTERVAL_MS);
+        assert!(owner.runtime().recovery.as_ref().unwrap().checkpoint_due().is_some(), "slow preview reads must not suppress checkpoint_due");
+        owner.turn();
+        gate.release(2);
+        assert!(
+            settle_until(&mut owner, |o| settled(o) && o.runtime().recovery.as_ref().unwrap().is_current(work_tab, &o.session().session_stamp())),
+            "changed drawing gets its copy while preview reads run"
+        );
+        let after_copy = started.load(Ordering::Acquire);
+        assert!(after_copy < 10, "copy landed without waiting for 200 previews, started={after_copy}");
+
+        assert!(settle_until(&mut owner, |_| started.load(Ordering::Acquire) >= 3));
+        assert!(!owner.runtime().recovery_busy(), "slow preview reads must not mark recovery_busy");
+        assert!(owner.runtime().recovery.as_ref().unwrap().checkpointed(owner.clock.now_ns()), "slow preview reads must not hold up checkpointed");
+        change(&mut owner);
+        owner.send(OwnerMsg::SessionShutdown);
+        gate.release(2);
+        assert!(settle_until(&mut owner, closed), "closing finishes without waiting for the remaining pictures");
+        let after_close = started.load(Ordering::Acquire);
+        assert!(after_close < 10, "no new pictures asked for once the window ends, started={after_close}");
+
+        gate.close();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_while_canvas_is_suspended_or_worker_is_gone_leaves_nothing_pending() {
+        for gone in [false, true] {
+            let (dir, roots, mut owner) = launched(&format!("gallery-discard-stopped-{gone}"));
+            create_unsaved_drawing(&mut owner, "Stopped", 1);
+            owner.app_mut().rt.gallery.snapshot_gpu = None;
+            if gone { owner.disconnect_workers(); } else { let _ = owner.app_mut().rt.session.suspend_renderer().unwrap(); }
+            close_and_discard(&mut owner);
+            assert!(settle_until(&mut owner, |o| settled(o) && recently_deleted(o) == [("Stopped".to_owned(), true)]), "gone={gone}: {:?}", owner.host_error());
+            let card = trash_cards(&owner).pop().unwrap();
+            let entry = owner.runtime().recovery.as_ref().unwrap().discarded_entry(&card.id).unwrap().clone();
+            assert!(!roots.sessions().join("packed").join(&entry.key).join("preview.png").exists(), "gone={gone}: card stays blank");
+            assert!(!owner.runtime().recovery_busy() && owner.runtime().gallery.in_flight_thumbs.is_empty());
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

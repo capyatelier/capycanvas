@@ -15,6 +15,7 @@ documents-discarded = „{ $name }“ liegt jetzt in „Zuletzt gelöscht“.
 documents-discarded-count = { $count } Zeichnungen liegen jetzt in „Zuletzt gelöscht“.
 documents-discard-refused = „{ $name }“ konnte nicht nach „Zuletzt gelöscht“ verschoben werden und ist noch geöffnet. { $detail }
 documents-unsaved-description = Änderungen gehen beim Schließen ohne Speichern verloren.
+documents-discarded-description = Verworfene Arbeit kommt in „Zuletzt gelöscht“.
 documents-discard = Änderungen verwerfen
 documents-new = Neue Zeichnung
 documents-open = Zeichnung oder Foto öffnen

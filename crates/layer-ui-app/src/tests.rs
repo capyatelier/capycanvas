@@ -6586,8 +6586,25 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     let (req_id, _) =
         layer_ui::pending_close_confirm(&session.state().requests).expect("confirm close request");
     let snap = snap_from(&mut session, Some(&initial), 2);
+    let mut kept_snap = (*snap).clone();
+    kept_snap.discards_kept = true;
+    host.update_snapshot(Arc::new(kept_snap), 900_000);
+    let kept_built = host.build_scene(viewport, 1.0, Some(true), 900_000);
+    let kept_text: String = kept_built.scene.display_list.commands.iter().filter_map(|c| match c {
+        DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    assert!(kept_text.contains("Discarded work goes to Recently deleted."), "{kept_text}");
+    assert!(!kept_text.contains("Changes will be lost if you close without saving."), "{kept_text}");
+
     host.update_snapshot(snap.clone(), 1_000_000);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    let lost_built = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    let lost_text: String = lost_built.scene.display_list.commands.iter().filter_map(|c| match c {
+        DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    assert!(lost_text.contains("Changes will be lost if you close without saving."), "{lost_text}");
+    assert!(!lost_text.contains("Discarded work goes to Recently deleted."), "{lost_text}");
 
     let cancel_rect = host
         .target_arr(TargetQuery::CloseConfirm(CloseDecision::Cancel))

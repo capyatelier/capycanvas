@@ -94,7 +94,6 @@ gallery-confirm-empty-deleted = { $count ->
 gallery-confirm-delete-permanently = „{ $name }“ endgültig löschen? Dies kann nicht rückgängig gemacht werden.
 gallery-confirm-discard = Änderungen an „{ $name }“ verwerfen?
 gallery-confirm-discard-count = Änderungen an { $count } Zeichnungen verwerfen?
-gallery-confirm-discard-new = Zeichnungen, die noch nie gespeichert wurden, werden geschlossen.
 gallery-a11y-drawing = { $name }, { $width } mal { $height }
 gallery-a11y-drawing-open = { $name }, { $width } mal { $height }, geöffnet
 gallery-a11y-stack = { $count ->

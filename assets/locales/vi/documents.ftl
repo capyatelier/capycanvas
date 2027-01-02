@@ -15,6 +15,7 @@ documents-discarded = Đã chuyển “{ $name }” vào Đã xóa gần đây.
 documents-discarded-count = Đã chuyển { $count } bản vẽ vào Đã xóa gần đây.
 documents-discard-refused = Không thể chuyển “{ $name }” vào Đã xóa gần đây nên bản vẽ vẫn đang mở. { $detail }
 documents-unsaved-description = Các thay đổi sẽ bị mất nếu đóng mà không lưu.
+documents-discarded-description = Công việc đã bỏ sẽ chuyển vào Đã xóa gần đây.
 documents-discard = Bỏ thay đổi
 documents-new = Bản vẽ mới
 documents-open = Mở bản vẽ hoặc ảnh

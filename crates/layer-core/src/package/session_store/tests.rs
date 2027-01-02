@@ -2610,3 +2610,94 @@
         let distinct = kept.iter().filter(|pixels| pixels.is_paged()).flat_map(|pixels| owned(pixels)).collect::<BTreeSet<_>>();
         assert_eq!(distinct.len(), 16 + 8 + 1);
     }
+
+    #[test]
+    fn preview_round_trips_leaves_head_and_packs_untouched_and_retires_cleanly() {
+        let cancel = AtomicBool::new(false);
+        let directory = Directory::new();
+        let mut store = open_store(&directory.0).wait().unwrap();
+        let mut editor = Editor::new(Document::new(PortableId::random(), 64, 64, DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+        let target = editor.document().working.target.unwrap();
+        let tile = RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(Default::default()), &vec![42; 256 * 256 * 4]).unwrap());
+        editor.perform(crate::Edit::SetRaster { target, revision: RasterRevision::backed(RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0; 2] }, tile)].into(), ..Default::default() }) }).unwrap();
+        let id = save(&mut store, &editor);
+        assert_eq!(store.mark_discarded(1234).wait().unwrap(), DiscardMark::Written);
+        let snapshot_files = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            for name in ["head.0", "head.1"] {
+                if let Ok(bytes) = fs::read(dir.join(name)) { out.insert(name.into(), bytes); }
+            }
+            for folder in ["generations", "packs", "resources"] {
+                if let Ok(entries) = fs::read_dir(dir.join(folder)) {
+                    for entry in entries.flatten() {
+                        if entry.file_type().is_ok_and(|t| t.is_file()) {
+                            out.insert(format!("{folder}/{}", entry.file_name().to_string_lossy()), fs::read(entry.path()).unwrap());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let before = snapshot_files(&directory.0);
+        let preview = super::super::preview::Preview::from_rgba([2, 2], vec![255, 0, 128, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255].into()).unwrap();
+        store.write_preview(&preview, &cancel).wait().unwrap();
+        assert_eq!(store.layout_fault().wait().unwrap(), None);
+        assert_eq!(snapshot_files(&directory.0), before);
+        let read = store.read_preview().wait().unwrap().unwrap();
+        assert_eq!((read.size(), read.pixels()), (preview.size(), preview.pixels()));
+        let loaded = store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap();
+        assert_eq!((store.generation(), loaded.editor.undo_len()), (Some(id), 1));
+        drop((editor, loaded));
+        store.retire().wait().unwrap();
+        assert!(!directory.0.join(PREVIEW_FILE).exists());
+        assert_eq!(store_hint_io(&NativeTransport::new(directory.0.clone())).wait().unwrap(), StoreHint::Keep);
+    }
+
+    #[test]
+    fn preview_write_failures_and_torn_or_missing_or_oversized_files_leave_copy_intact() {
+        let cancel = AtomicBool::new(false);
+        let directory = Directory::new();
+        let mut store = open_store(&directory.0).wait().unwrap();
+        let mut editor = Editor::new(Document::new(PortableId::random(), 64, 64, DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+        let target = editor.document().working.target.unwrap();
+        let tile = RasterTile::backed(TileBlob::encode(RasterPlane::Color.descriptor(Default::default()), &vec![77; 256 * 256 * 4]).unwrap());
+        editor.perform(crate::Edit::SetRaster { target, revision: RasterRevision::backed(RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0; 2] }, tile)].into(), ..Default::default() }) }).unwrap();
+        save(&mut store, &editor);
+        assert_eq!(store.mark_discarded(5678).wait().unwrap(), DiscardMark::Written);
+        let head_before = (fs::read(directory.0.join("head.0")).ok(), fs::read(directory.0.join("head.1")).ok());
+        let preview = super::super::preview::Preview::from_rgba([2, 1], vec![12, 34, 56, 255, 78, 90, 12, 255].into()).unwrap();
+
+        assert_eq!(store.layout_fault().wait().unwrap(), None);
+        assert!(store.read_preview().wait().unwrap().is_none());
+
+        for fault in [
+            Fault::StorageFull,
+            Fault::Remove,
+            Fault::Interrupt { operation: 1, after: false },
+            Fault::Interrupt { operation: 1, after: true },
+        ] {
+            let state = control(&store);
+            *state.lock().unwrap() = Control { fault: Some(fault), ..Default::default() };
+            assert!(store.write_preview(&preview, &cancel).wait().is_err());
+            *state.lock().unwrap() = Control::default();
+            assert_eq!((fs::read(directory.0.join("head.0")).ok(), fs::read(directory.0.join("head.1")).ok()), head_before);
+            assert_eq!(store.layout_fault().wait().unwrap(), None);
+            assert_eq!(store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor.undo_len(), 1);
+        }
+
+        fs::write(directory.0.join(PREVIEW_FILE), &preview.encoded()[..12]).unwrap();
+        assert_eq!(store.layout_fault().wait().unwrap(), None);
+        assert!(store.read_preview().wait().unwrap().is_none());
+        assert_eq!(store.load(ProjectLimits::default(), &cancel).wait().unwrap().unwrap().editor.undo_len(), 1);
+
+        fs::write(directory.0.join(PREVIEW_FILE), vec![0u8; super::super::preview::MAX_PREVIEW_BYTES + 1]).unwrap();
+        assert_eq!(store.layout_fault().wait().unwrap(), None);
+        assert!(store.read_preview().wait().unwrap().is_none());
+
+        store.write_preview(&preview, &cancel).wait().unwrap();
+        assert_eq!(store.read_preview().wait().unwrap().unwrap().pixels(), preview.pixels());
+
+        fs::remove_file(directory.0.join(PREVIEW_FILE)).unwrap();
+        fs::create_dir(directory.0.join(PREVIEW_FILE)).unwrap();
+        assert!(store.layout_fault().wait().unwrap().is_some());
+    }

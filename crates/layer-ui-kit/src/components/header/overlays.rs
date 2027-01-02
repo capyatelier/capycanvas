@@ -442,14 +442,14 @@ pub struct WindowQuestion { pub serial: u64, pub asks: WindowAsk }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlertPrompt {
-    CloseConfirm { id: u32, heading: String },
+    CloseConfirm { id: u32, heading: String, kept: bool },
     Window(std::sync::Arc<WindowQuestion>),
     SessionRecovery(std::sync::Arc<RecoveryPrompt>),
 }
 
 impl AlertPrompt {
-    pub fn top(pending: Option<(u32, String)>, window: Option<std::sync::Arc<WindowQuestion>>, session: Option<std::sync::Arc<RecoveryPrompt>>) -> Option<Self> {
-        window.map(Self::Window).or_else(|| pending.map(|(id, heading)| Self::CloseConfirm { id, heading })).or_else(|| session.map(Self::SessionRecovery))
+    pub fn top(pending: Option<(u32, String, bool)>, window: Option<std::sync::Arc<WindowQuestion>>, session: Option<std::sync::Arc<RecoveryPrompt>>) -> Option<Self> {
+        window.map(Self::Window).or_else(|| pending.map(|(id, heading, kept)| Self::CloseConfirm { id, heading, kept })).or_else(|| session.map(Self::SessionRecovery))
     }
 
     pub fn responses<A, I>(&self) -> Vec<OverlayPart<A, I>> {
@@ -2121,12 +2121,13 @@ fn reg_overlay_tipped<A, I: Hash>(
 
 fn resolve_alert_prompt(prompt: &AlertPrompt, loc: &Localizer) -> (String, String, NodeId, Vec<(String, CapyButton)>) {
     match prompt {
-        AlertPrompt::CloseConfirm { heading, .. } => {
+        AlertPrompt::CloseConfirm { heading, kept, .. } => {
             let spec = layer_ui::new_document_spec(loc);
             let save = loc.text(MessageId::COMMON_SAVE);
+            let body = if *kept { loc.text(MessageId::DOCUMENTS_DISCARDED_DESCRIPTION) } else { spec.unsaved_description };
             (
                 heading.clone(),
-                spec.unsaved_description.to_string(),
+                body.to_string(),
                 a11y::CLOSE_CONFIRM_DIALOG_NODE_ID,
                 vec![
                     (spec.cancel.to_string(), CapyButton::Standard),

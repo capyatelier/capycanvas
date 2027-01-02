@@ -1814,6 +1814,7 @@ impl OwnerRuntime {
         );
         snap.brush_loading = self.effective_brush_loading();
         snap.startup_backdrop = self.startup_backdrop();
+        snap.discards_kept = self.discards_kept();
     }
 
     pub(super) fn publish_gallery_transition_now(&mut self) {
@@ -5723,6 +5724,7 @@ impl ModelApp for OwnerLoopState {
             for save in self.rt.requests.saves.values_mut() {
                 save.ask = None;
             }
+            if let Some(recovery) = self.rt.recovery.as_mut() { recovery.cancel_previews(); }
             self.rt.gallery.retire_lanes();
             self.rt.requests.save_last_settings(self.rt.drawing_tabs.selected(), &self.rt.session);
             self.rt.requests.retire_lanes();
@@ -15492,7 +15494,7 @@ mod tests {
                 file: None,
                 display_name: None,
             };
-            let reopen_reply = recovery::RecoveryReply(recovery::Done::Reopened(recovery::PendingOpen::Path(Box::new(opened_path)), None, None));
+            let reopen_reply = recovery::RecoveryReply(recovery::Done::Reopened(recovery::PendingOpen::Path(Box::new(opened_path)), None, None), true);
             assert!(!reopen_reply.opens_drawing(), "Reopened keeps restore check unblocked");
             assert!(reopen_reply.leaves_drawing(), "Reopened waits on switch hold");
 

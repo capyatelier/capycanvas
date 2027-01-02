@@ -120,6 +120,7 @@ pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
+const PREVIEW_FILE: &str = "preview.png";
 const PACK_CUT: &str = "Recovery pack is shorter than its committed extent";
 fn checkpoint_bounds()->(u64,usize) {(ProjectLimits::default().metadata_bytes,super::json::MAX_JSON_NODES)}
 const STEPS_CUT: &str = "The drawing has more steps than its copy can hold";
@@ -970,7 +971,7 @@ impl SessionStore {
     pub async fn retire(&mut self)->Result<(),String> {
         self.validate_layout().await?;
         if !io::marker(&*self._owner.io,".retired").await? {io::create(&*self._owner.io,".retired",b"",&AtomicBool::new(false)).await?;}
-        for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}
+        for name in [".retiring","head.0","head.1","head.json",PREVIEW_FILE] {super::storage_budget::remove(&*self._owner.io,name).await?;}
         self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.unflushed=false;self.collect_garbage().await
     }
     async fn mark_head(&mut self,mark:HeadMark)->Result<Option<head::HeadRead>,String> {
@@ -995,6 +996,24 @@ impl SessionStore {
         let size=session["objects"].as_array().into_iter().flatten().map(|object|&object["record"]).find(|record|record["id"]==session["root"]["ref"])
             .and_then(|record|serde_json::from_value(record["data"]["size"].clone()).ok());
         Ok((session["metadata"].take(),size))
+    }
+    pub async fn write_preview(&self,preview:&super::preview::Preview,cancelled:&AtomicBool)->Result<(),String> {
+        check_cancelled(cancelled)?;self.validate_layout().await?;
+        if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
+        let bytes=preview.encoded();
+        let mut reservation=super::storage_budget::reserve(&*self._owner.io,bytes.len() as u64).await?;
+        super::storage_budget::remove(&*self._owner.io,PREVIEW_FILE).await?;
+        let written=io::create(&*self._owner.io,PREVIEW_FILE,bytes,cancelled).await;
+        if written.is_ok() {reservation.written(bytes.len() as u64)?;} else {let _=super::storage_budget::remove(&*self._owner.io,PREVIEW_FILE).await;}
+        written
+    }
+    pub async fn read_preview(&self)->Result<Option<super::preview::Preview>,String> {
+        match io::read_optional(&*self._owner.io,PREVIEW_FILE,super::preview::MAX_PREVIEW_BYTES as u64).await {
+            Ok(Some(bytes))=>Ok(super::preview::Preview::decode(bytes.into()).ok()),
+            Ok(None)=>Ok(None),
+            Err(error) if error=="Drawing store member exceeds admission"=>Ok(None),
+            Err(error)=>Err(error),
+        }
     }
     pub async fn stored_bytes(&self)->Result<u64,String> {
         let mut bytes=0;
@@ -1070,7 +1089,7 @@ impl SessionStore {
     async fn layout_fault(&self)->Result<Option<&'static str>,String> {
         for entry in self._owner.io.list("").await? {
             if ["resources","packs","generations"].contains(&entry.name.as_str()) && !entry.directory {return Ok(Some("Invalid drawing session directory"));}
-            if ["head.0","head.1","head.json",".retired",".retiring",".lock"].contains(&entry.name.as_str()) && entry.directory {return Ok(Some("Invalid drawing session member"));}
+            if ["head.0","head.1","head.json",".retired",".retiring",".lock",PREVIEW_FILE].contains(&entry.name.as_str()) && entry.directory {return Ok(Some("Invalid drawing session member"));}
         }Ok(None)
     }
     async fn refresh_head(&mut self)->Result<(),String> {

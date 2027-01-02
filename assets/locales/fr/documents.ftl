@@ -15,6 +15,7 @@ documents-discarded = « { $name } » a été déplacé dans Supprimés récemme
 documents-discarded-count = { $count } dessins ont été déplacés dans Supprimés récemment.
 documents-discard-refused = Impossible de déplacer « { $name } » dans Supprimés récemment. Le dessin reste ouvert. { $detail }
 documents-unsaved-description = Les modifications seront perdues si vous fermez sans enregistrer.
+documents-discarded-description = Le travail abandonné va dans Supprimés récemment.
 documents-discard = Abandonner les modifications
 documents-new = Nouveau dessin
 documents-open = Ouvrir un dessin ou une photo

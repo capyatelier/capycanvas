@@ -15,6 +15,7 @@ documents-discarded = ย้าย “{ $name }” ไปที่ “เพิ�
 documents-discarded-count = ย้าย { $count } ภาพวาดไปที่ “เพิ่งลบ” แล้ว
 documents-discard-refused = ย้าย “{ $name }” ไปที่ “เพิ่งลบ” ไม่ได้ ภาพวาดยังเปิดอยู่ { $detail }
 documents-unsaved-description = การเปลี่ยนแปลงจะสูญหายหากปิดโดยไม่บันทึก
+documents-discarded-description = งานที่ทิ้งจะไปอยู่ที่ “เพิ่งลบ”
 documents-discard = ทิ้งการเปลี่ยนแปลง
 documents-new = ภาพวาดใหม่
 documents-open = เปิดภาพวาดหรือภาพถ่าย

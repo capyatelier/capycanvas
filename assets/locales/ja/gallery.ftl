@@ -85,7 +85,6 @@ gallery-confirm-empty-deleted = { $count } 点の作品を完全に削除しま�
 gallery-confirm-delete-permanently = 「{ $name }」を完全に削除しますか？この操作は取り消せません。
 gallery-confirm-discard = 「{ $name }」の変更を破棄しますか？
 gallery-confirm-discard-count = { $count } 点の作品の変更を破棄しますか？
-gallery-confirm-discard-new = 一度も保存していない作品は閉じます。
 gallery-a11y-drawing = { $name }、{ $width } × { $height }
 gallery-a11y-drawing-open = { $name }、{ $width } × { $height }、開いています
 gallery-a11y-stack = { $name }、{ $count } 点の作品

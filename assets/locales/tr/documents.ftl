@@ -15,6 +15,7 @@ documents-discarded = “{ $name }” Son silinenler bölümüne taşındı.
 documents-discarded-count = { $count } çizim Son silinenler bölümüne taşındı.
 documents-discard-refused = “{ $name }” Son silinenler bölümüne taşınamadı ve hâlâ açık. { $detail }
 documents-unsaved-description = Kaydetmeden kapatırsanız değişiklikler kaybolur.
+documents-discarded-description = Atılan çalışma Son silinenler bölümüne gider.
 documents-discard = Değişiklikleri at
 documents-new = Yeni çizim
 documents-open = Çizim veya fotoğraf aç
