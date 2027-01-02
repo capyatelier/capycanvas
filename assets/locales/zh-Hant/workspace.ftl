@@ -790,4 +790,6 @@ quick-menu-or-finger-tap = 或手指輕點
 quick-menu-or-apple-pencil = 或使用 Apple Pencil
 quick-menu-pen-button-note = 如果繪圖筆按鈕在此沒有反應，請在繪圖板設定中將它設為按鍵，然後再按一次。
 quick-menu-remove-named = 移除 { $name }
+quick-menu-show-only-while-held = 僅在按住時顯示
+quick-menu-while-held = 按住時
 workspace-tool-description-correct-line = 直接在向量線條上塗抹以加粗、變細、平滑、捏合或重繪線條

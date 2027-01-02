@@ -764,4 +764,6 @@ quick-menu-or-finger-tap = Veya parmak dokunuşu
 quick-menu-or-apple-pencil = Veya Apple Pencil ile
 quick-menu-pen-button-note = Bir kalem düğmesi burada tepki vermezse tablet ayarlarından ona bir tuş atayın, ardından tekrar basın.
 quick-menu-remove-named = { $name } kaldır
+quick-menu-show-only-while-held = Yalnızca basılı tutulurken göster
+quick-menu-while-held = Basılı tutulurken
 workspace-tool-description-correct-line = Vektör çizgilerini doğrudan çizgi üzerinde kalınlaştırın, inceltin, yumuşatın, çekin veya yeniden çizin

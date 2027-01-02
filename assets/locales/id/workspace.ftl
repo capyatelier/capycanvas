@@ -1341,4 +1341,6 @@ quick-menu-or-finger-tap = Atau ketukan jari
 quick-menu-or-apple-pencil = Atau dengan Apple Pencil
 quick-menu-pen-button-note = Jika tombol pena tidak merespons di sini, atur menjadi tombol papan ketik di pengaturan tablet Anda, lalu tekan lagi.
 quick-menu-remove-named = Hapus { $name }
+quick-menu-show-only-while-held = Tampilkan hanya selama ditahan
+quick-menu-while-held = Selama ditahan
 workspace-tool-description-correct-line = Tebalkan, tipiskan, haluskan, cubit, atau gambar ulang goresan vektor langsung pada garis

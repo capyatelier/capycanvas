@@ -752,4 +752,6 @@ quick-menu-or-finger-tap = หรือการแตะด้วยนิ้�
 quick-menu-or-apple-pencil = หรือด้วย Apple Pencil
 quick-menu-pen-button-note = หากปุ่มปากกาไม่ตอบสนองที่นี่ ให้ตั้งค่าเป็นแป้นพิมพ์ในการตั้งค่าแท็บเล็ต แล้วกดอีกครั้ง
 quick-menu-remove-named = เอา { $name } ออก
+quick-menu-show-only-while-held = แสดงเฉพาะขณะกดค้าง
+quick-menu-while-held = ขณะกดค้าง
 workspace-tool-description-correct-line = ปรับความหนา ทำให้เรียบ ดึง หรือวาดเส้นเวกเตอร์ใหม่บนเส้นได้โดยตรง

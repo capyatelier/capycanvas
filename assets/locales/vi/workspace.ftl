@@ -761,4 +761,6 @@ quick-menu-or-finger-tap = Hoặc chạm bằng ngón tay
 quick-menu-or-apple-pencil = Hoặc bằng Apple Pencil
 quick-menu-pen-button-note = Nếu nút bút không phản hồi ở đây, hãy gán một phím cho nút đó trong cài đặt bảng vẽ rồi nhấn lại.
 quick-menu-remove-named = Xóa { $name }
+quick-menu-show-only-while-held = Chỉ hiện khi giữ
+quick-menu-while-held = Khi giữ
 workspace-tool-description-correct-line = Làm dày, làm mảnh, làm mượt, kéo hoặc vẽ lại nét vector trực tiếp trên đường nét

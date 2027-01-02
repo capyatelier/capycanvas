@@ -80,6 +80,7 @@ fn saved_quick_menus_gain_neither_new_menus_nor_new_keys() {
         id: 2,
         tabs: vec![QuickMenuTab { content: QuickMenuTabContent::Panel { panel: Panel::Color }, size: None }],
         openers: Some(Vec::new()),
+        while_held: Vec::new(),
     };
     let settings = Settings { quick_menus: Some(vec![saved, own]), ..Settings::default() };
     assert_eq!(settings.effective_quick_menus().iter().map(|m| m.id).collect::<Vec<_>>(), [STARTER_QUICK_MENU_ID, 2]);
@@ -1554,6 +1555,7 @@ fn quick_menu_dividers_collapse_and_undo_restores_them() {
             size: None,
         }],
         openers: Some(Vec::new()),
+        while_held: Vec::new(),
     }]);
     s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveTile { menu: 1, toolbar: 1, tile: 3 } }).unwrap();
     let QuickMenuTabContent::Toolbar { tiles: after_remove, .. } = &s.state.settings.effective_quick_menus()[0].tabs[0].content else {
@@ -3048,4 +3050,288 @@ fn names_the_app_gave_quick_menu_toolbars_follow_the_language_after_an_edit() {
     assert_eq!(edited.effective_quick_menus()[0].row_title(&german), fresh);
     let panels = edited.project_quick_menu_panels(&german);
     assert_eq!(panels.iter().map(|panel| panel.title_localized(&german)).collect::<Vec<_>>(), ["Grundlagen", "Werkzeuge"]);
+}
+
+#[test]
+fn quick_menu_while_held_session_lifecycle_keys_pen_buttons_picks_and_cancels() {
+    let key_input = |key: &str, pressed: bool, modifiers: Modifiers| UiInput::Key {
+        key: key.into(),
+        latin: None,
+        pressed,
+        repeat: false,
+        modifiers,
+        editing: false,
+        divider: None,
+    };
+    let toggle_while_held = |s: &mut UiSession<Recorder>, menu: u32, opener: QuickMenuOpener, on: bool| {
+        invoke(s, CommandId::QuickMenus);
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu, replace: Some(opener) } }).unwrap();
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu, while_held: on } }).unwrap();
+        s.dispatch(UiAction::CloseSettings).unwrap();
+    };
+
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+    s.set_quick_menu_canvas_pointer(Some([400.0, 300.0]));
+    let y = QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) };
+    let pen1 = QuickMenuOpener::Gesture { trigger: "pen.button.primary".into() };
+    let pen2 = QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
+    let pen3 = QuickMenuOpener::Gesture { trigger: "pen.button.tertiary".into() };
+
+    for opener in [&y, &pen2] {
+        assert!(!s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, opener, Platform::Gtk));
+    }
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu: COLOR_QUICK_MENU_ID, opener: pen1.clone(), replace: true } }).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu: LAYERS_QUICK_MENU_ID, opener: pen3.clone(), replace: true } }).unwrap();
+    assert!(!s.state.settings.quick_menu_opener_while_held(COLOR_QUICK_MENU_ID, &pen1, Platform::Gtk));
+    assert!(!s.state.settings.quick_menu_opener_while_held(LAYERS_QUICK_MENU_ID, &pen3, Platform::Gtk));
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    for (button, expected_menu) in [
+        (PenButton::Primary, COLOR_QUICK_MENU_ID),
+        (PenButton::Secondary, STARTER_QUICK_MENU_ID),
+        (PenButton::Tertiary, LAYERS_QUICK_MENU_ID),
+    ] {
+        s.input(UiInput::PenButton { button, pressed: true }).unwrap();
+        assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
+        s.input(UiInput::PenButton { button, pressed: false }).unwrap();
+        assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
+        s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::Close }).unwrap();
+    }
+
+    toggle_while_held(&mut s, STARTER_QUICK_MENU_ID, y.clone(), true);
+    toggle_while_held(&mut s, STARTER_QUICK_MENU_ID, pen2.clone(), true);
+    toggle_while_held(&mut s, COLOR_QUICK_MENU_ID, pen1.clone(), true);
+    toggle_while_held(&mut s, LAYERS_QUICK_MENU_ID, pen3.clone(), true);
+
+    let before_brush = s.state.brush.preset;
+    let before_tool = s.layer_interaction.tool;
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.quick_menu_observe_pointer([420.0, 320.0]);
+    let rel = s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert!(rel.handled);
+    assert_eq!(s.open_quick_menu_id(), None);
+    assert_eq!((s.state.brush.preset, s.layer_interaction.tool), (before_brush, before_tool));
+
+    for (button, expected_menu) in [
+        (PenButton::Primary, COLOR_QUICK_MENU_ID),
+        (PenButton::Secondary, STARTER_QUICK_MENU_ID),
+        (PenButton::Tertiary, LAYERS_QUICK_MENU_ID),
+    ] {
+        s.input(UiInput::PenButton { button, pressed: true }).unwrap();
+        assert_eq!(s.open_quick_menu_id(), Some(expected_menu));
+        let rel = s.input(UiInput::PenButton { button, pressed: false }).unwrap();
+        assert!(rel.handled);
+        assert_eq!(s.open_quick_menu_id(), None);
+    }
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    let eraser_tile = s.state.workspace.layout.panel(Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID)).unwrap()
+        .tiles().iter().find(|t| t.control == ToolbarControl::Command { command: CommandId::Eraser }).unwrap().id;
+    s.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID), tile: eraser_tile }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+    assert!(s.command(CommandId::Eraser).selected);
+    let after_pick_rel = s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert!(!after_pick_rel.handled);
+    assert_eq!(s.open_quick_menu_id(), None);
+    assert!(s.command(CommandId::Eraser).selected);
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color, top_left: None } }).unwrap();
+    let picked = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.2, 0.7, 0.4, 1.0]).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: picked } }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.dispatch(UiAction::SetBrushSize { value: 42.0 }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+    assert_eq!(s.state.colors.foreground, picked);
+    assert!((s.state.brush.diameter - 42.0).abs() < 0.01);
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID), top_left: None } }).unwrap();
+    s.dispatch(UiAction::ActivateTile { panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID), tile: eraser_tile }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+    let rc_down = UiInput::Pointer { id: 9, phase: ContactPhase::Down, kind: PointerKind::Mouse, button: PointerButton::Secondary, position: [400.0, 300.0], time_ns: 10 };
+    let rc_up = UiInput::Pointer { id: 9, phase: ContactPhase::Up, kind: PointerKind::Mouse, button: PointerButton::Secondary, position: [400.0, 300.0], time_ns: 20 };
+    s.input(rc_down).unwrap();
+    s.input(rc_up).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("q", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(UiInput::Blur).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+
+    s.input(key_input("y", true, Modifiers::default())).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(UiInput::ReleaseKeys).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(UiInput::Blur).unwrap();
+    assert_eq!(s.open_quick_menu_id(), None);
+
+    invoke(&mut s, CommandId::QuickMenus);
+    s.dispatch(UiAction::QuickMenu {
+        action: QuickMenuAction::EditTools { menu: STARTER_QUICK_MENU_ID, tab: QuickMenuTabKey::Toolbar { id: STARTER_QUICK_MENU_TOOLBAR_ID } },
+    }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+    s.input(key_input("y", false, Modifiers::default())).unwrap();
+    s.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+    assert_eq!(s.open_quick_menu_id(), Some(STARTER_QUICK_MENU_ID));
+}
+
+#[test]
+fn quick_menu_while_held_preferences_saving_conflicts_and_lenient_load() {
+    let key_input = |key: &str, pressed: bool| UiInput::Key {
+        key: key.into(),
+        latin: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::default(),
+        editing: false,
+        divider: None,
+    };
+    let y = QuickMenuOpener::Key { chord: KeyChord::new("y", Modifiers::default()) };
+    let pen2 = QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
+    let tap2 = QuickMenuOpener::Gesture { trigger: "touch.tap.2".into() };
+
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::QuickMenus);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(y.clone()) } }).unwrap();
+    let page = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert!(!page.while_held && page.while_held_enabled);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+    let starter = s.state.settings.quick_menus.as_ref().unwrap().iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap();
+    assert!(starter.openers.is_none());
+    assert_eq!(starter.while_held, vec![y.clone()]);
+    assert!(s.state.settings.can_restore_starter(Platform::Gtk));
+    assert!(s.preferences().unwrap().quick_menus.opener_page.unwrap().while_held);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+    let detail = s.preferences().unwrap().quick_menus.detail.unwrap();
+    assert_eq!(detail.openers.iter().find(|o| o.opener == y).unwrap().detail, "While held");
+    assert_eq!(detail.openers.iter().find(|o| o.opener == pen2).unwrap().detail, "");
+
+    let saved = serde_json::to_string(&s.state.settings).unwrap();
+    let reloaded = Settings::restore(&saved);
+    assert!(reloaded.quick_menus.as_ref().unwrap()[0].openers.is_none());
+    assert!(reloaded.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &y, Platform::Gtk));
+    assert!(!reloaded.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &pen2, Platform::Gtk));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(y.clone()) } }).unwrap();
+    assert!(s.preferences().unwrap().quick_menus.opener_page.unwrap().while_held);
+    s.input(key_input("f6", true)).unwrap();
+    s.input(key_input("f6", false)).unwrap();
+    let f6 = QuickMenuOpener::Key { chord: KeyChord::new("f6", Modifiers::default()) };
+    assert!(!s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &y, Platform::Gtk));
+    assert!(s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &f6, Platform::Gtk));
+    let starter = s.state.settings.quick_menus.as_ref().unwrap().iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap();
+    assert!(!starter.while_held.contains(&y));
+
+    s.dispatch(UiAction::QuickMenu { action: QuickMenuAction::RemoveOpener { menu: STARTER_QUICK_MENU_ID, opener: f6.clone() } }).unwrap();
+    let starter = s.state.settings.quick_menus.as_ref().unwrap().iter().find(|m| m.id == STARTER_QUICK_MENU_ID).unwrap();
+    assert!(starter.while_held.is_empty());
+    let undo_id = s.state.notice.as_ref().unwrap().id;
+    s.dispatch(UiAction::Notice { id: undo_id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &f6, Platform::Gtk));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+    let add_page = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert!(!add_page.while_held && add_page.while_held_enabled);
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+    s.input(key_input("f7", true)).unwrap();
+    s.input(key_input("f7", false)).unwrap();
+    let f7 = QuickMenuOpener::Key { chord: KeyChord::new("f7", Modifiers::default()) };
+    assert!(s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &f7, Platform::Gtk));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+    s.input(key_input("b", true)).unwrap();
+    s.input(key_input("b", false)).unwrap();
+    let conflict_page = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert!(conflict_page.conflict.is_some() && conflict_page.while_held && conflict_page.while_held_enabled);
+    let confirm = s.preferences().unwrap().capture.unwrap().confirm_action();
+    s.dispatch(UiAction::Preferences { action: confirm }).unwrap();
+    let b = QuickMenuOpener::Key { chord: KeyChord::new("b", Modifiers::default()) };
+    assert!(s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &b, Platform::Gtk));
+
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: None } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+    s.dispatch(UiAction::Preferences { action: PreferenceAction::PickQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, opener: tap2.clone() } }).unwrap();
+    let tap_conflict = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert!(tap_conflict.conflict.is_some() && !tap_conflict.while_held && !tap_conflict.while_held_enabled);
+    let confirm_tap = s.preferences().unwrap().capture.unwrap().confirm_action();
+    s.dispatch(UiAction::Preferences { action: confirm_tap }).unwrap();
+    assert!(!s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &tap2, Platform::Gtk));
+
+    for non_holdable in [QuickMenuOpener::RightClick, tap2.clone()] {
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(non_holdable.clone()) } }).unwrap();
+        let page = s.preferences().unwrap().quick_menus.opener_page.unwrap();
+        assert!(!page.while_held && !page.while_held_enabled);
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+        assert!(!s.state.settings.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &non_holdable, Platform::Gtk));
+        s.dispatch(UiAction::Preferences { action: PreferenceAction::CancelShortcut }).unwrap();
+    }
+
+    let mut ipad = session(Platform::Ios);
+    ipad.input(UiInput::PencilSettings {
+        settings: PencilSettings {
+            double_tap: PencilPreferredAction::ShowToolPalette,
+            squeeze: PencilPreferredAction::SwitchEraser,
+        },
+    }).unwrap();
+    let pencil_dt = QuickMenuOpener::Gesture { trigger: PENCIL_DOUBLE_TAP_TRIGGER.into() };
+    ipad.dispatch(UiAction::QuickMenu { action: QuickMenuAction::AddOpener { menu: STARTER_QUICK_MENU_ID, opener: pencil_dt.clone(), replace: true } }).unwrap();
+    invoke(&mut ipad, CommandId::QuickMenus);
+    ipad.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+    ipad.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(pencil_dt.clone()) } }).unwrap();
+    let pencil_page = ipad.preferences().unwrap().quick_menus.opener_page.unwrap();
+    assert!(!pencil_page.while_held && !pencil_page.while_held_enabled);
+
+    let mut old_json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    old_json["quick_menus"][0].as_object_mut().unwrap().remove("while_held");
+    let from_old = Settings::restore(&old_json.to_string());
+    assert!(from_old.quick_menus.as_ref().unwrap()[0].while_held.is_empty());
+    assert!(!from_old.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &y, Platform::Gtk));
+
+    let mut damaged_json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    damaged_json["quick_menus"][0]["while_held"] = serde_json::json!([
+        "broken",
+        { "kind": "right_click" },
+        { "kind": "gesture", "trigger": "touch.tap.2" },
+        { "kind": "key", "chord": { "key": "f9" } },
+        { "kind": "key", "chord": { "key": "y" } }
+    ]);
+    let from_damaged = Settings::restore(&damaged_json.to_string());
+    let f9 = QuickMenuOpener::Key { chord: KeyChord::new("f9", Modifiers::default()) };
+    assert!(from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &y, Platform::Gtk));
+    assert!(!from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &f9, Platform::Gtk));
+    assert!(!from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &QuickMenuOpener::RightClick, Platform::Gtk));
+    assert!(!from_damaged.quick_menu_opener_while_held(STARTER_QUICK_MENU_ID, &tap2, Platform::Gtk));
 }

@@ -767,4 +767,6 @@ quick-menu-or-finger-tap = Oder ein Fingertippen
 quick-menu-or-apple-pencil = Oder mit Apple Pencil
 quick-menu-pen-button-note = Wenn eine Stifttaste hier nichts tut, weise ihr in den Tableteinstellungen eine Taste zu und drücke sie erneut.
 quick-menu-remove-named = { $name } entfernen
+quick-menu-show-only-while-held = Nur solange gedrückt zeigen
+quick-menu-while-held = Solange gedrückt
 workspace-tool-description-correct-line = Vektorlinien direkt auf der Linie verdicken, verjüngen, glätten, kneifen oder neu zeichnen

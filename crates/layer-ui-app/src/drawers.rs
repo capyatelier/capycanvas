@@ -4425,4 +4425,144 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quick_menu_while_held_release_mid_color_and_slider_drag_keeps_values_and_releases_capture() {
+        use layer_ui::{
+            ContactPhase, Modifiers, Panel, PointerButton, PreferenceAction, QuickMenuAction,
+            QuickMenuOpener, SettingsPage, STARTER_QUICK_MENU_ID,
+            STARTER_QUICK_MENU_TOOLBAR_ID, ToolbarControl, UiAction, UiInput,
+        };
+        use crate::{
+            SliderId,
+            hit::{ComponentKey, DrawerId, PanelSlot},
+            panels::PanelPart,
+            tests::OutcomeActions,
+        };
+
+        let key = |k: &str, pressed: bool| UiInput::Key {
+            key: k.into(),
+            latin: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::default(),
+            editing: false,
+            divider: None,
+        };
+        let vp = [1280.0, 800.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        session.set_quick_menu_canvas_pointer(Some([640.0, 400.0]));
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::InsertControl {
+                menu: STARTER_QUICK_MENU_ID,
+                toolbar: STARTER_QUICK_MENU_TOOLBAR_ID,
+                before: None,
+                control: ToolbarControl::BrushSizeSlider,
+            },
+        }).unwrap();
+        let y_opener = QuickMenuOpener::Key { chord: layer_ui::KeyChord::new("y", Modifiers::default()) };
+        session.dispatch(UiAction::OpenSettings { page: SettingsPage::QuickMenus }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID } }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(y_opener) } }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true } }).unwrap();
+        session.dispatch(UiAction::CloseSettings).unwrap();
+
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        let mut seq = 1u64;
+        let mut t = 10_000_000u64;
+        let mut snapshot = snap(&mut session, None, seq);
+        let pump = |session: &mut UiSession<StubRenderer>, host: &mut WorkspaceHost, snapshot: &mut Arc<UiSnapshot>, seq: &mut u64, t: &mut u64| {
+            *t += 16_000_000;
+            *seq += 1;
+            *snapshot = snap(session, Some(snapshot), *seq);
+            let up_out = host.update_snapshot(snapshot.clone(), *t);
+            for a in up_out.into_ui_actions() {
+                let _ = session.dispatch(a);
+            }
+            let built = host.build_scene(vp, 1.0, Some(true), *t);
+            for a in built.actions {
+                let _ = session.dispatch(a);
+            }
+            if let Some((event, facts, viewport)) = built.chrome {
+                let _ = session.input(UiInput::Chrome { event, facts, viewport });
+            }
+        };
+        let apply = |session: &mut UiSession<StubRenderer>, out: crate::UiEventOutcome| {
+            for a in out.into_ui_actions() {
+                let _ = session.dispatch(a);
+            }
+        };
+
+        session.input(key("y", true)).unwrap();
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::Color, top_left: None },
+        }).unwrap();
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        let wheel = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            if !matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::Color)) {
+                return None;
+            }
+            match host.latest_layout().parts.panel(*hit)?.1 {
+                PanelPart::ColorWheelStage { wheel, .. } => Some(wheel.translate(r.x, r.y)),
+                _ => None,
+            }
+        }).expect("color wheel in quick menu");
+        let start_color = session.state().colors.foreground;
+        let wheel_down = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5];
+        let wheel_drag = [wheel.x + wheel.width * 0.72, wheel.y + wheel.height * 0.35];
+        t += 16_000_000;
+        let out = host.pointer_event(ContactPhase::Down, PointerButton::Primary, wheel_down, vp, t);
+        apply(&mut session, out);
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        t += 16_000_000;
+        let out = host.pointer_event(ContactPhase::Move, PointerButton::Primary, wheel_drag, vp, t);
+        apply(&mut session, out);
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        let dragged_color = session.state().colors.foreground;
+        assert_ne!(dragged_color, start_color);
+        assert!(host.has_pointer_capture());
+
+        session.input(key("y", false)).unwrap();
+        assert!(session.state().customization.quick_menu.is_none());
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        assert!(!host.has_pointer_capture(), "color drag capture cleared when held quick menu closes");
+        assert_eq!(session.state().colors.foreground, dragged_color, "color keeps its last dragged value");
+        t += 16_000_000;
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, wheel_drag, vp, t);
+
+        session.input(key("y", true)).unwrap();
+        session.dispatch(UiAction::QuickMenu {
+            action: QuickMenuAction::SelectTab { menu: STARTER_QUICK_MENU_ID, panel: Panel::QuickMenuToolbar(STARTER_QUICK_MENU_TOOLBAR_ID), top_left: None },
+        }).unwrap();
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        let slider_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(DrawerId::QuickMenu), Panel::QuickMenuToolbar(_)))
+                && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::Slider { id: SliderId::ToolbarSize(_), .. }))
+            .then_some(*r)
+        }).expect("brush size slider in quick menu");
+        let start_size = session.state().brush.diameter;
+        let s_down = [slider_rect.x + slider_rect.width * 0.5, slider_rect.y + slider_rect.height * 0.5];
+        let s_drag = [slider_rect.x + slider_rect.width * 0.5, slider_rect.y + slider_rect.height * 0.15];
+        t += 16_000_000;
+        let out = host.pointer_event(ContactPhase::Down, PointerButton::Primary, s_down, vp, t);
+        apply(&mut session, out);
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        t += 16_000_000;
+        let out = host.pointer_event(ContactPhase::Move, PointerButton::Primary, s_drag, vp, t);
+        apply(&mut session, out);
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        let dragged_size = session.state().brush.diameter;
+        assert!((dragged_size - start_size).abs() > 1.0);
+        assert!(host.has_pointer_capture());
+
+        session.input(key("y", false)).unwrap();
+        assert!(session.state().customization.quick_menu.is_none());
+        pump(&mut session, &mut host, &mut snapshot, &mut seq, &mut t);
+        assert!(!host.has_pointer_capture(), "slider drag capture cleared when held quick menu closes");
+        assert!((session.state().brush.diameter - dragged_size).abs() < 0.01, "slider keeps its last dragged value");
+        t += 16_000_000;
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, s_drag, vp, t);
+    }
+
 }

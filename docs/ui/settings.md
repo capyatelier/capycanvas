@@ -342,7 +342,9 @@ stays with the tablet driver and the host's previous behavior. Tap and Apple
 Pencil overrides are stored under `gestures`, keyed by trigger ID. An empty
 value turns off a default (or, for Apple Pencil, chooses Nothing instead of
 following iPad Settings). Quick menus are stored in `quick_menus` and each
-menu's last tab in `quick_menu_tabs`.
+menu's last tab in `quick_menu_tabs`. A key or pen-button quick menu opener can
+be set to **Show only while held** (stored in `while_held`) so releasing it
+closes the menu without picking.
 
 On iPad, when the shell reports iPad Settings › Apple Pencil, Pen & Mouse shows
 an **Apple Pencil** group (in place of Pen buttons) with **Double-tap** and

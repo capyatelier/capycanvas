@@ -790,4 +790,6 @@ quick-menu-or-finger-tap = 또는 손가락 탭
 quick-menu-or-apple-pencil = 또는 Apple Pencil로
 quick-menu-pen-button-note = 여기에서 펜 버튼이 반응하지 않으면 태블릿 설정에서 키로 지정한 뒤 다시 누르세요.
 quick-menu-remove-named = { $name } 제거
+quick-menu-show-only-while-held = 누르는 동안만 표시
+quick-menu-while-held = 누르는 동안
 workspace-tool-description-correct-line = 벡터 선 위를 직접 문질러 굵게, 가늘게, 매끄럽게, 집거나 다시 그립니다

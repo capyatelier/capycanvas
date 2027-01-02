@@ -409,6 +409,7 @@ mod tests {
                 size: None,
             }],
             openers: Some(Vec::new()),
+            while_held: Vec::new(),
         });
         window_b.quick_menus = Some(menus);
         store.write_changes(&base, &window_b).unwrap();

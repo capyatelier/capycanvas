@@ -894,6 +894,8 @@ pub struct PreferencesState {
     #[serde(skip)]
     pub(crate) quick_menu_opener_message: Option<String>,
     #[serde(skip)]
+    pub(crate) quick_menu_opener_while_held: bool,
+    #[serde(skip)]
     pub(crate) quick_menu_highlight: Option<(u64, crate::QuickMenuHighlightTarget)>,
     #[serde(skip)]
     next_highlight_token: u64,
@@ -1084,6 +1086,7 @@ impl PreferencesState {
         self.pending_quick_menu_opener = None;
         self.replacing_quick_menu_opener = None;
         self.quick_menu_opener_message = None;
+        self.quick_menu_opener_while_held = false;
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -1284,6 +1287,10 @@ pub enum PreferenceAction {
     PickQuickMenuOpener {
         menu: u32,
         opener: crate::QuickMenuOpener,
+    },
+    SetQuickMenuOpenerWhileHeld {
+        menu: u32,
+        while_held: bool,
     },
 }
 
@@ -2090,6 +2097,7 @@ impl PreferencesState {
                 self.pending_quick_menu_opener = None;
                 self.replacing_quick_menu_opener = None;
                 self.quick_menu_opener_message = None;
+                self.quick_menu_opener_while_held = false;
             }
         }
     }
@@ -2233,11 +2241,12 @@ impl PreferencesState {
             self.editing_shortcut.is_none()
                 && self.capture.as_ref().is_some_and(|c| c.id == crate::quick_menu_action_id(id))
         });
-        let opener_capture = adding_qm_opener.then_some((
-            self.replacing_quick_menu_opener.as_ref(),
-            self.pending_quick_menu_opener.as_ref(),
-            self.quick_menu_opener_message.as_deref(),
-        ));
+        let opener_capture = adding_qm_opener.then_some(crate::quick_menus::QuickMenuOpenerCapture {
+            replacing: self.replacing_quick_menu_opener.as_ref(),
+            pending: self.pending_quick_menu_opener.as_ref(),
+            message: self.quick_menu_opener_message.as_deref(),
+            while_held: self.quick_menu_opener_while_held,
+        });
         let highlight = self
             .quick_menu_highlight
             .as_ref()
@@ -2718,9 +2727,13 @@ impl PreferencesState {
                     && let Some(menu_id) = crate::parse_quick_menu_action_id(&capture.id)
                 {
                     let replacing = self.replacing_quick_menu_opener.clone();
+                    let while_held = self.quick_menu_opener_while_held;
                     settings
                         .set_quick_menu_opener(menu_id, opener.clone(), replacing.as_ref(), replace, platform, self.pencil_settings, localizer)
                         .map_err(PreferenceEditError::Localized)?;
+                    if opener.can_hold() {
+                        let _ = settings.set_quick_menu_opener_while_held(menu_id, &opener, while_held, platform);
+                    }
                     self.highlight_quick_menu(crate::QuickMenuHighlightTarget::Opener(menu_id, opener));
                     self.clear_quick_menu_opener_capture();
                     return Ok(());
@@ -2752,12 +2765,14 @@ impl PreferencesState {
                 if let Some(mut menus) = settings.quick_menus.take() {
                     if let Some(starter) = menus.iter_mut().find(|m| m.id == crate::STARTER_QUICK_MENU_ID) {
                         starter.openers = None;
+                        starter.while_held.clear();
                     }
                     let mut claimed = settings.clone();
                     claimed.quick_menus = Some(menus.iter().filter(|m| m.id == crate::STARTER_QUICK_MENU_ID).cloned().collect());
                     for menu in menus.iter_mut().filter(|m| m.id != crate::STARTER_QUICK_MENU_ID) {
                         if let Some(openers) = &mut menu.openers {
                             openers.retain(|o| !o.is_pencil() && !claimed.opener_claimed_by_other(menu.id, o, platform, self.pencil_settings, localizer));
+                            menu.while_held.retain(|o| openers.contains(o));
                         }
                     }
                     settings.quick_menus = Some(menus);
@@ -3022,6 +3037,9 @@ impl PreferencesState {
                 self.quick_menu_picker = None;
                 self.editing_shortcut = None;
                 self.clear_quick_menu_opener_capture();
+                self.quick_menu_opener_while_held = replace
+                    .as_ref()
+                    .is_some_and(|o| o.can_hold() && settings.quick_menu_opener_while_held(menu, o, platform));
                 self.replacing_quick_menu_opener = replace;
                 self.capture = Some(ShortcutCapture::listening(
                     crate::quick_menu_action_id(menu),
@@ -3030,7 +3048,34 @@ impl PreferencesState {
                 ));
             }
             PreferenceAction::DismissQuickMenuOpenerConflict => {
+                if let Some(menu) = self.quick_menu_capture_id()
+                    && let Some(old) = self.replacing_quick_menu_opener.as_ref()
+                {
+                    self.quick_menu_opener_while_held = old.can_hold()
+                        && settings.quick_menu_opener_while_held(menu, old, platform);
+                }
                 self.reset_quick_menu_opener_listening(None, localizer);
+            }
+            PreferenceAction::SetQuickMenuOpenerWhileHeld { menu, while_held } => {
+                if self.quick_menu_capture_id() != Some(menu) {
+                    return Ok(());
+                }
+                let target = self
+                    .pending_quick_menu_opener
+                    .as_ref()
+                    .or(self.replacing_quick_menu_opener.as_ref());
+                if !target.is_none_or(crate::QuickMenuOpener::can_hold) {
+                    return Ok(());
+                }
+                self.quick_menu_opener_while_held = while_held;
+                if self.pending_quick_menu_opener.is_none()
+                    && let Some(existing) = self.replacing_quick_menu_opener.clone()
+                    && existing.can_hold()
+                {
+                    settings
+                        .set_quick_menu_opener_while_held(menu, &existing, while_held, platform)
+                        .map_err(PreferenceEditError::Localized)?;
+                }
             }
             PreferenceAction::PickQuickMenuOpener { menu, opener } => {
                 if matches!(opener, crate::QuickMenuOpener::Key { .. }) || !opener.is_valid() {
@@ -3076,8 +3121,12 @@ impl PreferencesState {
         localizer: &Localizer,
     ) {
         let replacing = self.replacing_quick_menu_opener.clone();
+        let while_held = self.quick_menu_opener_while_held;
         match settings.try_set_quick_menu_opener(menu, opener.clone(), replacing.as_ref(), false, platform, self.pencil_settings, localizer) {
             Ok(crate::quick_menus::SetOpenerOutcome::Saved(_)) => {
+                if opener.can_hold() {
+                    let _ = settings.set_quick_menu_opener_while_held(menu, &opener, while_held, platform);
+                }
                 self.highlight_quick_menu(crate::QuickMenuHighlightTarget::Opener(menu, opener));
                 self.clear_quick_menu_opener_capture();
             }

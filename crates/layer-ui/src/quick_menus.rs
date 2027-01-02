@@ -105,6 +105,14 @@ impl QuickMenuOpener {
         matches!(self, Self::Gesture { trigger } if pencil_gesture_for_trigger(trigger).is_some())
     }
 
+    pub fn can_hold(&self) -> bool {
+        match self {
+            Self::Key { chord } => chord.validate_for(false).is_ok(),
+            Self::RightClick => false,
+            Self::Gesture { trigger } => crate::GESTURE_TRIGGERS.iter().any(|t| t.id == trigger && t.held),
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Key { chord } => chord.validate_for(false).is_ok(),
@@ -353,6 +361,8 @@ pub struct QuickMenu {
     pub tabs: Vec<QuickMenuTab>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::optional_vec")]
     pub openers: Option<Vec<QuickMenuOpener>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::lenient::vec")]
+    pub while_held: Vec<QuickMenuOpener>,
 }
 
 pub(crate) fn deserialize_quick_menus<'de, D: serde::Deserializer<'de>>(
@@ -396,7 +406,13 @@ pub(crate) fn deserialize_quick_menus<'de, D: serde::Deserializer<'de>>(
             }
             dedup
         });
-        clean.push(QuickMenu { id: menu.id, tabs, openers });
+        let mut while_held = Vec::with_capacity(menu.while_held.len());
+        for opener in menu.while_held {
+            if opener.can_hold() && !while_held.contains(&opener) {
+                while_held.push(opener);
+            }
+        }
+        clean.push(QuickMenu { id: menu.id, tabs, openers, while_held });
     }
     Ok(Some(clean))
 }
@@ -444,6 +460,7 @@ impl QuickMenu {
     pub fn is_unmodified_default(&self, reference: &QuickMenu) -> bool {
         self.id == reference.id
             && self.openers.is_none()
+            && self.while_held.is_empty()
             && self.same_tabs(reference)
             && self.tabs.iter().zip(&reference.tabs).all(|(a, b)| match (&a.content, &b.content) {
                 (
@@ -476,6 +493,7 @@ pub fn default_quick_menus() -> Vec<QuickMenu> {
         id,
         tabs: vec![QuickMenuTab { content: QuickMenuTabContent::Panel { panel }, size: None }],
         openers: None,
+        while_held: Vec::new(),
     };
     vec![starter_quick_menu(), single(COLOR_QUICK_MENU_ID, Panel::Color), single(LAYERS_QUICK_MENU_ID, Panel::Layers)]
 }
@@ -531,6 +549,7 @@ pub fn starter_quick_menu() -> QuickMenu {
             QuickMenuTab { content: QuickMenuTabContent::Panel { panel: Panel::Palettes }, size: None },
         ],
         openers: None,
+        while_held: Vec::new(),
     }
 }
 
@@ -623,6 +642,7 @@ pub struct QuickMenuPageCopy {
     pub or_finger_tap: String,
     pub or_apple_pencil: String,
     pub pen_button_note: String,
+    pub show_only_while_held: String,
     pub cancel: String,
     pub replace: String,
 }
@@ -730,6 +750,8 @@ pub struct QuickMenuOpenerPageView {
     pub prompt: String,
     pub message: Option<String>,
     pub conflict: Option<QuickMenuOpenerConflict>,
+    pub while_held: bool,
+    pub while_held_enabled: bool,
     pub finger_taps: Vec<QuickMenuOpenerChoice>,
     pub pencil_gestures: Vec<QuickMenuOpenerChoice>,
     pub has_pen_buttons: bool,
@@ -874,9 +896,15 @@ pub struct QuickMenuDrawer {
 pub(crate) enum QuickMenuUndoItem {
     Tile { menu: u32, toolbar: u32, index: usize, tiles: Vec<ToolbarTile> },
     Tab { menu: u32, index: usize, tab: QuickMenuTab, was_saved_last: bool },
-    Opener { menu: u32, index: usize, opener: QuickMenuOpener },
+    Opener { menu: u32, index: usize, opener: QuickMenuOpener, while_held: bool },
     Menu { index: usize, menu: QuickMenu, saved_tab: Option<QuickMenuTabKey> },
     RestoreStarter { previous: Option<(usize, QuickMenu)>, saved_tab: Option<QuickMenuTabKey> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldQuickMenuOpener {
+    Key(String),
+    PenButton(PenButton),
 }
 
 #[derive(Clone, Debug)]
@@ -901,6 +929,7 @@ pub(crate) struct QuickMenuRuntime {
     pub last_pointer: Option<[f32; 2]>,
     pub last_pencil: Option<[f32; 2]>,
     pub right_click: Option<RightClickTrack>,
+    pub held_opener: Option<(HeldQuickMenuOpener, u32)>,
     pub tap_midpoint: Option<[f32; 2]>,
     pub tap_count: usize,
     pub undo: Option<(u64, QuickMenuUndo)>,
@@ -988,6 +1017,13 @@ pub(crate) enum SetOpenerOutcome {
     Conflict(QuickMenuOpenerOwner),
 }
 
+pub(crate) struct QuickMenuOpenerCapture<'a> {
+    pub replacing: Option<&'a QuickMenuOpener>,
+    pub pending: Option<&'a QuickMenuOpener>,
+    pub message: Option<&'a str>,
+    pub while_held: bool,
+}
+
 impl Settings {
     pub fn effective_quick_menus(&self) -> std::borrow::Cow<'_, [QuickMenu]> {
         match &self.quick_menus {
@@ -1027,8 +1063,63 @@ impl Settings {
             .iter_mut()
             .find(|m| m.id == menu_id)
             .ok_or("Unknown quick menu")?;
+        menu.while_held.retain(|o| openers.contains(o));
         menu.openers = Some(openers);
         Ok(true)
+    }
+
+    pub fn quick_menu_opener_while_held(
+        &self,
+        menu_id: u32,
+        opener: &QuickMenuOpener,
+        platform: Platform,
+    ) -> bool {
+        if !opener.can_hold() {
+            return false;
+        }
+        self.effective_quick_menus()
+            .iter()
+            .find(|m| m.id == menu_id)
+            .is_some_and(|m| m.while_held.contains(opener) && self.quick_menu_openers(m, platform).contains(opener))
+    }
+
+    pub(crate) fn set_quick_menu_opener_while_held(
+        &mut self,
+        menu_id: u32,
+        opener: &QuickMenuOpener,
+        while_held: bool,
+        platform: Platform,
+    ) -> Result<bool, String> {
+        if !opener.can_hold() {
+            return Ok(false);
+        }
+        let has_opener = self
+            .effective_quick_menus()
+            .iter()
+            .find(|m| m.id == menu_id)
+            .ok_or("Unknown quick menu")
+            .map(|m| self.quick_menu_own_openers(m, platform).contains(opener))?;
+        if !has_opener || self.quick_menu_opener_while_held(menu_id, opener, platform) == while_held {
+            return Ok(false);
+        }
+        let menu = self
+            .ensure_quick_menus_materialized()
+            .iter_mut()
+            .find(|m| m.id == menu_id)
+            .ok_or("Unknown quick menu")?;
+        let changed = if while_held {
+            if menu.while_held.contains(opener) {
+                false
+            } else {
+                menu.while_held.push(opener.clone());
+                true
+            }
+        } else {
+            let before = menu.while_held.len();
+            menu.while_held.retain(|o| o != opener);
+            menu.while_held.len() != before
+        };
+        Ok(changed)
     }
 
     pub(crate) fn plain_right_click_pans(&self, platform: Platform) -> bool {
@@ -1070,8 +1161,10 @@ impl Settings {
             return menus.len() < MAX_QUICK_MENUS;
         };
         let reference = starter_quick_menu();
+        let current_openers = self.quick_menu_openers(current, platform);
         !current.same_tabs(&reference)
-            || self.quick_menu_openers(current, platform) != self.quick_menu_openers(&reference, platform)
+            || current_openers != self.quick_menu_openers(&reference, platform)
+            || current_openers.iter().any(|o| current.while_held.contains(o))
     }
 
     pub(crate) fn opener_owner(
@@ -1354,7 +1447,7 @@ impl Settings {
         layout: &DockLayout,
         editing: Option<u32>,
         picker_mode: Option<QuickMenuPickerMode>,
-        opener_capture: Option<(Option<&QuickMenuOpener>, Option<&QuickMenuOpener>, Option<&str>)>,
+        opener_capture: Option<QuickMenuOpenerCapture<'_>>,
         highlight: Option<(u64, &QuickMenuHighlightTarget)>,
         drawing_open: bool,
         platform: Platform,
@@ -1391,6 +1484,9 @@ impl Settings {
                                 _ => None,
                             })
                             .unwrap_or_default(),
+                        _ if opener.can_hold() && menu.while_held.contains(&opener) => {
+                            l.text(MessageId::QUICK_MENU_WHILE_HELD).to_string()
+                        }
                         _ => String::new(),
                     };
                     let key_parts = opener.key_parts(platform, l);
@@ -1451,8 +1547,10 @@ impl Settings {
                 groups: self.quick_menu_picker_groups(layout, menu_id, l),
             }
         });
-        let opener_page = detail.as_ref().zip(opener_capture).map(|(detail, (replacing, pending, message))| {
+        let opener_page = detail.as_ref().zip(opener_capture).map(|(detail, capture)| {
+            let QuickMenuOpenerCapture { replacing, pending, message, while_held } = capture;
             let has_pen_buttons = platform.pen_buttons();
+            let while_held_enabled = pending.or(replacing).is_none_or(QuickMenuOpener::can_hold);
             let title = match replacing {
                 Some(old) => {
                     let mut args = crate::localization::FluentArgs::new();
@@ -1510,6 +1608,8 @@ impl Settings {
                 prompt,
                 message: message.map(str::to_owned),
                 conflict,
+                while_held: while_held_enabled && while_held,
+                while_held_enabled,
                 finger_taps,
                 pencil_gestures,
                 has_pen_buttons,
@@ -1539,6 +1639,7 @@ impl Settings {
                 or_finger_tap: l.text(MessageId::QUICK_MENU_OR_FINGER_TAP).to_string(),
                 or_apple_pencil: l.text(MessageId::QUICK_MENU_OR_APPLE_PENCIL).to_string(),
                 pen_button_note: l.text(MessageId::QUICK_MENU_PEN_BUTTON_NOTE).to_string(),
+                show_only_while_held: l.text(MessageId::QUICK_MENU_SHOW_ONLY_WHILE_HELD).to_string(),
                 cancel: l.text(MessageId::COMMON_CANCEL).to_string(),
                 replace: l.text(MessageId::QUICK_MENU_REPLACE_OPENER).to_string(),
             },

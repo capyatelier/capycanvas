@@ -49,7 +49,7 @@ pub enum DialogItem {
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
-    QuickMenuList, QuickMenuNew, QuickMenuPickerGroup(u8), QuickMenuOpeners, QuickMenuOpenerBox, QuickMenuOpenerTaps, QuickMenuOpenerPencil, QuickMenuTabs, QuickMenuDelete,
+    QuickMenuList, QuickMenuNew, QuickMenuPickerGroup(u8), QuickMenuOpeners, QuickMenuOpenerBox, QuickMenuOpenerWhileHeld, QuickMenuOpenerTaps, QuickMenuOpenerPencil, QuickMenuTabs, QuickMenuDelete,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),

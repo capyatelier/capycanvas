@@ -215,6 +215,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.interaction.navigation = None;
                 reply.handled = true;
             }
+            let closed = self.release_held_quick_menu(|src| *src == HeldQuickMenuOpener::PenButton(button))?;
+            if closed != 0 {
+                reply.change = reply.change.merged(self.changed(closed, false));
+                reply.handled = true;
+            }
             reply.handled |= self.release_hold(trigger);
             return Ok(());
         }
@@ -248,7 +253,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(menu) = self.state.settings.quick_menu_for_gesture(trigger, self.state.platform) {
             reply.handled = true;
-            let regions = self.trigger_quick_menu(menu, None, None, false)?;
+            let regions = self.trigger_quick_menu_opener(
+                menu,
+                None,
+                false,
+                &QuickMenuOpener::Gesture { trigger: trigger.into() },
+                HeldQuickMenuOpener::PenButton(button),
+            )?;
             reply.change = reply.change.merged(self.changed(regions, false));
             return Ok(());
         }

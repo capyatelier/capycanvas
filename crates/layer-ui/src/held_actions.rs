@@ -90,13 +90,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn dispatch_spring(&mut self, key: String, action: UiAction, repeat: bool) -> Result<UiChange, String> {
-        if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin } } = action {
-            if repeat {
-                return Ok(UiChange::default());
-            }
-            let regions = self.trigger_quick_menu(menu, None, origin, true)?;
-            return Ok(self.changed(regions, false));
-        }
         if repeat
             && let UiAction::Invoke { command: cmd @ (CommandId::Undo | CommandId::Redo) } = action
             && self.local_transform_history(cmd == CommandId::Redo) == Some(super::transform_steps::LocalStepHistory::Disabled)
@@ -205,6 +198,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(key) = self.interaction.spring.as_ref().map(|spring| spring.key.clone()) {
             change = change.merged(self.release_spring(&key));
+        }
+        let closed = self.release_held_quick_menu(|src| matches!(src, HeldQuickMenuOpener::Key(_)))?;
+        if closed != 0 {
+            change = change.merged(self.changed(closed, false));
         }
         if self.finish_transform_nudge(true)? {
             change = change.merged(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
@@ -382,15 +379,22 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// The bindings of a pressed key, most specific first. Keys with held
     /// modifiers fall back to the chord without them.
-    pub(super) fn held_shortcut_matches(&self, key: &str, modifiers: Modifiers, canvas: bool) -> Vec<ShortcutDefinition> {
+    pub(super) fn held_shortcut_matches_with_chord(&self, key: &str, modifiers: Modifiers, canvas: bool) -> (KeyChord, Vec<ShortcutDefinition>) {
         let context = canvas.then(|| self.binding_category());
         let settings = &self.state.settings;
-        let matches = settings.shortcut_matches(&KeyChord::new(key, modifiers), self.state.platform, context);
+        let primary = KeyChord::new(key, modifiers);
+        let matches = settings.shortcut_matches(&primary, self.state.platform, context);
         let released = self.held_modifiers(modifiers);
         if matches.is_empty() && released != modifiers {
-            return settings.shortcut_matches(&KeyChord::new(key, released), self.state.platform, context);
+            let fallback = KeyChord::new(key, released);
+            let matches = settings.shortcut_matches(&fallback, self.state.platform, context);
+            return (fallback, matches);
         }
-        matches
+        (primary, matches)
+    }
+
+    pub(super) fn held_shortcut_matches(&self, key: &str, modifiers: Modifiers, canvas: bool) -> Vec<ShortcutDefinition> {
+        self.held_shortcut_matches_with_chord(key, modifiers, canvas).1
     }
 
     /// Whether a key binding would do anything now. Dispatch skips disabled

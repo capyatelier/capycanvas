@@ -790,4 +790,6 @@ quick-menu-or-finger-tap = 或手指轻点
 quick-menu-or-apple-pencil = 或使用 Apple Pencil
 quick-menu-pen-button-note = 如果笔按钮在此无响应，请在数位板设置中将其设为一个按键，然后再次按下。
 quick-menu-remove-named = 移除 { $name }
+quick-menu-show-only-while-held = 仅在按住时显示
+quick-menu-while-held = 按住时
 workspace-tool-description-correct-line = 直接在矢量线条上涂抹以加粗、变细、平滑、捏合或重绘线条

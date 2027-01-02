@@ -1957,6 +1957,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if !pressed {
                     self.interaction.pressed.retain(|k| *k != name);
                     let was_suppressed = self.release_suppressed_input(&name);
+                    let closed = self.release_held_quick_menu(|src| matches!(src, HeldQuickMenuOpener::Key(k) if k == &name))?;
+                    if closed != 0 {
+                        reply.change = reply.change.merged(self.changed(closed, false));
+                        reply.handled = true;
+                    }
                     reply.change = reply.change.merged(self.release_navigation(&name)?);
                     reply.change = reply.change.merged(self.release_spring(&name));
                     let (change, changed) = self.sync_modifier_keys(hold_allowed)?;
@@ -2138,7 +2143,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         } {
                             reply.handled = true;
                         } else {
-                            let bindings = self.held_shortcut_matches(&key, modifiers, divider.is_none());
+                            let (chord, bindings) = self.held_shortcut_matches_with_chord(&key, modifiers, divider.is_none());
                             let matched = !bindings.is_empty();
                             let binding = bindings.into_iter().find(|b| self.binding_enabled(&b.action));
                             if binding.is_none() && !reply.handled
@@ -2153,7 +2158,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if let Some(ShortcutDefinition { action: ShortcutAction::Action { action }, repeat: repeats, .. }) = binding
                                 && (!repeat || repeats)
                             {
-                                reply.change = reply.change.merged(self.dispatch_spring(name.clone(), *action, repeat)?);
+                                if let UiAction::QuickMenu { action: QuickMenuAction::Toggle { menu, origin } } = *action {
+                                    if !repeat {
+                                        let regions = self.trigger_quick_menu_opener(
+                                            menu,
+                                            origin,
+                                            true,
+                                            &QuickMenuOpener::Key { chord },
+                                            HeldQuickMenuOpener::Key(name.clone()),
+                                        )?;
+                                        reply.change = reply.change.merged(self.changed(regions, false));
+                                    }
+                                } else {
+                                    reply.change = reply.change.merged(self.dispatch_spring(name.clone(), *action, repeat)?);
+                                }
                             }
                         }
                     }
@@ -2304,6 +2322,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.interaction.capture_suppressed.clear();
                 self.quick_menu_clear_pointer();
                 self.quick_menu_cancel_right_click();
+                let qm_held = self.release_held_quick_menu(|_| true)?;
+                if qm_held != 0 {
+                    reply.change = reply.change.merged(self.changed(qm_held, false));
+                }
                 let qm_cancel = self.quick_menu_cancel_interaction();
                 if qm_cancel != 0 {
                     reply.change = reply.change.merged(self.changed(qm_cancel, false));

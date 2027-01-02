@@ -4,7 +4,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::card_grid::FormCardGrid;
 use layer_ui_kit::components::form::{
-    CardGridKind, CardPicture, Form, FormBlock, FormCard, FormHost, FormQuickMenus, FormRow,
+    CardGridKind, CardPicture, Form, FormBlock, FormCard, FormControl, FormHost, FormQuickMenus, FormRow,
     FormSetting, FormTarget, FormToggle, QuickMenuVisuals, ToggleInk,
 };
 
@@ -108,6 +108,13 @@ pub(super) fn form<'a>(snap: &'a UiSnapshot, view: &'a PreferencesView, fields: 
             id: D::QuickMenuOpenerBox,
             grid: Box::new(FormCardGrid { kind: CardGridKind::Single, cards: vec![box_card], trailing: None, visuals, drag: None }),
         });
+        blocks.push(FormBlock::Row(FormRow {
+            id: D::QuickMenuOpenerWhileHeld,
+            label: &copy.show_only_while_held,
+            description: "",
+            control: FormControl::Switch(opener_page.while_held),
+            enabled: opener_page.while_held_enabled,
+        }));
         for (id, heading, key_tag, choices) in [
             (D::QuickMenuOpenerTaps, &copy.or_finger_tap, "qm-tap", &opener_page.finger_taps),
             (D::QuickMenuOpenerPencil, &copy.or_apple_pencil, "qm-pencil", &opener_page.pencil_gestures),
@@ -273,6 +280,13 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::QuickMenuOpenerBox, FormTarget::Action(1)) => {
             let capture = view.capture.as_ref().filter(|c| c.conflict.is_some())?;
             Some(Activation::Action(preference(capture.confirm_action())))
+        }
+        (D::QuickMenuOpenerWhileHeld, FormTarget::Activate) => {
+            let opener_page = page.opener_page.as_ref().filter(|p| p.while_held_enabled)?;
+            Some(Activation::Action(preference(PreferenceAction::SetQuickMenuOpenerWhileHeld {
+                menu: opener_page.menu,
+                while_held: !opener_page.while_held,
+            })))
         }
         (D::QuickMenuOpenerTaps | D::QuickMenuOpenerPencil, FormTarget::Option(index)) => {
             let opener_page = page.opener_page.as_ref()?;
@@ -1978,5 +1992,94 @@ mod tests {
             m.sync(pick_dt);
             assert_eq!(m.session.preferences().unwrap().quick_menus.opener_page.unwrap().conflict.unwrap().label, "Pencil double-tap");
         }
+    }
+
+    #[test]
+    fn quick_menu_while_held_switch_and_card_subtitle_desktop_phone_themes_and_locales() {
+        let y = layer_ui::QuickMenuOpener::Key { chord: layer_ui::KeyChord::new("y", layer_ui::Modifiers::default()) };
+        let pen2 = layer_ui::QuickMenuOpener::Gesture { trigger: "pen.button.secondary".into() };
+        let run_in_card = |m: &mut Mounted, text: &str, viewport, dark| {
+            let card = m.hit(D::QuickMenuOpeners, FormTarget::Option(2)).expect("Pen button 2 card");
+            let built = m.host.build_scene(viewport, 1.0, Some(dark), m.t + 1);
+            let run = built.scene.text_runs_in_view()
+                .find(|(run, r)| run.text.as_ref() == text && r.x >= card.x - 0.5 && r.max_x() <= card.max_x() + 0.5)
+                .map(|(_, r)| (r.y - card.y, card.max_y() - r.max_y()));
+            run
+        };
+        for (platform, viewport) in [(Platform::Gtk, [1280.0, 900.0]), (Platform::Android, [390.0, 844.0])] {
+            for dark in [false, true] {
+                let mut m = Mounted::open(platform, viewport, dark);
+                m.host.set_accessibility_active(true);
+                m.sync([preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID })]);
+                let name_alone = run_in_card(&mut m, "Pen button 2", viewport, dark).expect("card name");
+                assert!(run_in_card(&mut m, "While held", viewport, dark).is_none());
+                m.sync([preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(pen2.clone()) })]);
+                let switch_rect = m.hit(D::QuickMenuOpenerWhileHeld, FormTarget::Activate).expect("while held switch");
+                let tap_rect = m.hit(D::QuickMenuOpenerTaps, FormTarget::Option(0)).expect("finger tap card");
+                assert!(switch_rect.max_y() < tap_rect.y, "switch sits above finger taps");
+                let toggle_on = m.click(D::QuickMenuOpenerWhileHeld, FormTarget::Activate);
+                assert_eq!(
+                    toggle_on,
+                    [preference(PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true })]
+                );
+                m.sync(toggle_on);
+                assert!(m.session.preferences().unwrap().quick_menus.opener_page.unwrap().while_held);
+                m.sync([preference(PreferenceAction::CancelShortcut)]);
+                let name = run_in_card(&mut m, "Pen button 2", viewport, dark).expect("card name");
+                let label = run_in_card(&mut m, "While held", viewport, dark).expect("card label");
+                assert!((name.0 - name_alone.0).abs() < 0.5, "{platform:?} dark={dark}: the label leaves the picture and name in place: {name_alone:?} {name:?}");
+                assert!((label.1 - name_alone.1).abs() < 0.5, "{platform:?} dark={dark}: the label keeps the margin below: {name_alone:?} {label:?}");
+
+                m.sync([preference(PreferenceAction::BeginQuickMenuOpener {
+                    menu: STARTER_QUICK_MENU_ID,
+                    replace: Some(layer_ui::QuickMenuOpener::RightClick),
+                })]);
+                assert!(m.hit(D::QuickMenuOpenerWhileHeld, FormTarget::Activate).is_none());
+                let tree = m.host.build_accessibility_tree();
+                let node_id = OverlayPart::Form(FormPart { item: D::QuickMenuOpenerWhileHeld, target: FormTarget::Activate }).node().unwrap();
+                let (_, node) = tree.nodes.iter().find(|(id, _)| *id == node_id).expect("disabled switch in a11y");
+                assert!(node.is_disabled());
+            }
+        }
+
+        let mut cut = Vec::new();
+        for viewport in [[390.0, 2000.0], [1280.0, 2000.0]] {
+            for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+                let mut m = Mounted::open(Platform::Gtk, viewport, false);
+                m.session.set_localization(layer_ui::Localizer::shared(language));
+                m.sync([
+                    preference(PreferenceAction::EditQuickMenu { menu: STARTER_QUICK_MENU_ID }),
+                    preference(PreferenceAction::BeginQuickMenuOpener { menu: STARTER_QUICK_MENU_ID, replace: Some(y.clone()) }),
+                    preference(PreferenceAction::SetQuickMenuOpenerWhileHeld { menu: STARTER_QUICK_MENU_ID, while_held: true }),
+                ]);
+                let switch_label = m.session.preferences().unwrap().quick_menus.copy.show_only_while_held;
+                let opener_built = m.host.build_scene(viewport, 1.0, Some(false), m.t + 1);
+                let mut found_row = false;
+                for (run, rect) in opener_built.scene.text_runs_in_view().filter(|(run, _)| run.text.as_ref() == switch_label) {
+                    found_row = true;
+                    let style = ctk::TypeStyle { size: run.font_size, line_height: run.font_size * run.line_height.unwrap(), weight: run.font_weight };
+                    let size = ctk::with_shared_measurer(|measurer| measurer.measure(ctk_scene::TextMeasureRequest::new(&run.text, style.into()).with_max_width(Some(rect.width))));
+                    if size.height > rect.height + 0.5 || size.width > rect.width + 0.5 {
+                        cut.push(format!("row {language:?} {viewport:?} {:?} needs {:?} in {:?}", run.text, [size.width, size.height], [rect.width, rect.height]));
+                    }
+                }
+                assert!(found_row, "{language:?} {viewport:?}: switch row label painted");
+
+                m.sync([preference(PreferenceAction::CancelShortcut)]);
+                let subtitle = m.session.preferences().unwrap().quick_menus.detail.unwrap().openers[0].detail.clone();
+                let card_built = m.host.build_scene(viewport, 1.0, Some(false), m.t + 1);
+                let mut found_card = false;
+                for (run, rect) in card_built.scene.text_runs_in_view().filter(|(run, _)| run.text.as_ref() == subtitle) {
+                    found_card = true;
+                    let style = ctk::TypeStyle { size: run.font_size, line_height: run.font_size * run.line_height.unwrap(), weight: run.font_weight };
+                    let size = ctk::with_shared_measurer(|measurer| measurer.measure(ctk_scene::TextMeasureRequest::new(&run.text, style.into()).with_max_width(Some(rect.width))));
+                    if size.height > rect.height + 0.5 || size.width > rect.width + 0.5 {
+                        cut.push(format!("card {language:?} {viewport:?} {:?} needs {:?} in {:?}", run.text, [size.width, size.height], [rect.width, rect.height]));
+                    }
+                }
+                assert!(found_card, "{language:?} {viewport:?}: card subtitle painted");
+            }
+        }
+        assert!(cut.is_empty(), "clipped translations:\n{}", cut.join("\n"));
     }
 }

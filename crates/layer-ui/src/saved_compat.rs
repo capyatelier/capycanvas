@@ -591,6 +591,9 @@ fn complete_settings()->Settings {
             crate::QuickMenuOpener::RightClick,
             crate::QuickMenuOpener::Gesture { trigger: "touch.tap.4".into() },
         ]),
+        while_held: vec![
+            crate::QuickMenuOpener::Key { chord: KeyChord::new("m", Modifiers { alt: true, ..Default::default() }) },
+        ],
     };
     value["quick_menus"]=serde_json::to_value(vec![quick_menu]).unwrap();
     value["quick_menu_tabs"]=json!({ "1": serde_json::to_value(crate::QuickMenuTabKey::Panel { panel: Panel::Color }).unwrap() });

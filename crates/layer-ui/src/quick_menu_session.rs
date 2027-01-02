@@ -1103,6 +1103,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn close_quick_menu_internal(&mut self, save_tab: bool) -> Result<u32, String> {
+        self.quick_menu.held_opener = None;
         self.quick_menu.interaction = None;
         self.quick_menu.pre_drag_tab = None;
         self.state.customization.quick_menu_drag = None;
@@ -1163,6 +1164,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             opened_by_keyboard,
         );
         drop(menus);
+        self.quick_menu.held_opener = None;
         self.quick_menu.pre_drag_tab = None;
         self.quick_menu.top_left = None;
         self.quick_menu.interaction = None;
@@ -1201,6 +1203,40 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.close_quick_menu_internal(true);
         }
         self.open_quick_menu(menu, tab, origin, opened_by_keyboard)
+    }
+
+    pub(super) fn trigger_quick_menu_opener(
+        &mut self,
+        menu: u32,
+        origin: Option<[f32; 2]>,
+        opened_by_keyboard: bool,
+        opener: &QuickMenuOpener,
+        held: HeldQuickMenuOpener,
+    ) -> Result<u32, String> {
+        let was_open = self.open_quick_menu_id() == Some(menu);
+        let regions = self.trigger_quick_menu(menu, None, origin, opened_by_keyboard)?;
+        if !was_open
+            && self.open_quick_menu_id() == Some(menu)
+            && self.state.settings.quick_menu_opener_while_held(menu, opener, self.state.platform)
+        {
+            self.quick_menu.held_opener = Some((held, menu));
+        }
+        Ok(regions)
+    }
+
+    pub(super) fn release_held_quick_menu(
+        &mut self,
+        matcher: impl FnOnce(&HeldQuickMenuOpener) -> bool,
+    ) -> Result<u32, String> {
+        let matches = self
+            .quick_menu
+            .held_opener
+            .as_ref()
+            .is_some_and(|(source, menu)| self.open_quick_menu_id() == Some(*menu) && matcher(source));
+        if !matches {
+            return Ok(0);
+        }
+        self.close_quick_menu_internal(true)
     }
 
     pub(super) fn sync_open_quick_menu(&mut self) -> u32 {
@@ -1369,17 +1405,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                     false
                 }
             }
-            QuickMenuUndoItem::Opener { menu, index, opener } => {
+            QuickMenuUndoItem::Opener { menu, index, opener, while_held } => {
                 if self.state.settings.opener_explicitly_claimed_by_other(menu, &opener, platform, &l) {
                     false
                 } else {
-                    self.state.settings.edit_quick_menu_openers(menu, platform, |list| {
+                    let restored = self.state.settings.edit_quick_menu_openers(menu, platform, |list| {
                         if list.contains(&opener) {
                             return false;
                         }
-                        list.insert(index.min(list.len()), opener);
+                        list.insert(index.min(list.len()), opener.clone());
                         true
-                    }).unwrap_or(false)
+                    }).unwrap_or(false);
+                    if restored && while_held {
+                        let _ = self.state.settings.set_quick_menu_opener_while_held(menu, &opener, true, platform);
+                    }
+                    restored
                 }
             }
             QuickMenuUndoItem::Menu { index, mut menu, saved_tab } => {
@@ -1588,7 +1628,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if menus.len() >= MAX_QUICK_MENUS {
                         return Err("Quick menu limit reached".into());
                     }
-                    menus.push(QuickMenu { id, tabs: vec![built], openers: Some(Vec::new()) });
+                    menus.push(QuickMenu { id, tabs: vec![built], openers: Some(Vec::new()), while_held: Vec::new() });
                     Ok(Some(None))
                 })?;
                 if self.state.settings_open && self.state.preferences.page == SettingsPage::QuickMenus {
@@ -1666,6 +1706,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             QuickMenuAction::RemoveOpener { menu, opener } => {
                 let platform = self.state.platform;
                 let l = self.state.localization.clone();
+                let while_held = self.state.settings.quick_menu_opener_while_held(menu, &opener, platform);
                 let mut removed = None;
                 let changed = self.state.settings.edit_quick_menu_openers(menu, platform, |list| {
                     let Some(index) = list.iter().position(|o| o == &opener) else {
@@ -1680,7 +1721,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let (index, removed_opener) = removed.unwrap();
                 let label = removed_opener.localized_label(platform, &l);
                 let undo = QuickMenuUndo {
-                    item: QuickMenuUndoItem::Opener { menu, index, opener: removed_opener },
+                    item: QuickMenuUndoItem::Opener { menu, index, opener: removed_opener, while_held },
                     reopen: None,
                 };
                 let regions = self.finish_quick_menu_mutation(Some((MessageId::QUICK_MENU_REMOVED_OPENER, label, undo)))?;

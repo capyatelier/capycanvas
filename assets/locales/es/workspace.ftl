@@ -767,4 +767,6 @@ quick-menu-or-finger-tap = O un toque con dedos
 quick-menu-or-apple-pencil = O con Apple Pencil
 quick-menu-pen-button-note = Si un botón del lápiz no hace nada aquí, asígnale una tecla en los ajustes de tu tableta y vuelve a pulsarlo.
 quick-menu-remove-named = Quitar { $name }
+quick-menu-show-only-while-held = Mostrar solo al mantener pulsado
+quick-menu-while-held = Al mantener
 workspace-tool-description-correct-line = Engrosa, adelgaza, suaviza, pellizca o redibuja trazos vectoriales directamente sobre la línea

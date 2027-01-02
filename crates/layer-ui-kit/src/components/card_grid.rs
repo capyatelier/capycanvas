@@ -209,10 +209,11 @@ pub(super) fn paint_highlight_tint<T, O>(
     }
 }
 
-struct CardText { title: TypeStyle, detail: TypeStyle, pad_x: f32, title_h: f32, gap: f32, detail_h: f32, top: f32, min_picture: f32 }
+struct CardText { title: TypeStyle, detail: TypeStyle, pad_x: f32, title_h: f32, gap: f32, detail_h: f32, top: f32 }
 
 impl CardText {
     const MARGIN: f32 = 14.0;
+    const MIN_PICTURE: f32 = 30.0;
 
     fn new<T, O>(ctx: &PaintCtx<'_, T, O>, kind: CardGridKind, card: &FormCard<'_>, width: f32) -> Self {
         let (keys, compact) = (kind == CardGridKind::Keys, width < 120.0);
@@ -235,13 +236,15 @@ impl CardText {
             gap: if !has_t || !has_s { 0.0 } else if keys { 2.0 } else { 4.0 },
             detail_h: height(card.subtitle, detail),
             top: if keys && card.remove.is_some() { 6.0 } else { 0.0 },
-            min_picture: if keys && has_s { 24.0 } else { 30.0 },
         }
     }
 
     fn height(&self) -> f32 { self.title_h + self.gap + self.detail_h }
 
-    fn card_height(&self) -> f32 { self.top + self.min_picture + Self::MARGIN + self.height() }
+    fn card_height(&self, kind: CardGridKind, row_h: f32) -> f32 {
+        let detail = if kind == CardGridKind::Keys { self.gap + self.detail_h } else { 0.0 };
+        (row_h + detail).max(self.top + Self::MIN_PICTURE + Self::MARGIN + self.height())
+    }
 }
 
 pub(super) fn card_grid_layout<T, O, I>(ctx: &PaintCtx<'_, T, O>, grid: &FormCardGrid<'_, I>, area: Rect, rtl: bool) -> (Vec<Rect>, Option<Rect>, f32, Option<Grid>) {
@@ -259,7 +262,7 @@ pub(super) fn card_grid_layout<T, O, I>(ctx: &PaintCtx<'_, T, O>, grid: &FormCar
     let mut layout = of_height(row_h);
     if matches!(grid.kind, CardGridKind::Keys | CardGridKind::Taps) {
         let width = layout.cell(area.width, 0).width;
-        layout = of_height(grid.cards.iter().map(|card| CardText::new(ctx, grid.kind, card, width).card_height()).fold(row_h, f32::max));
+        layout = of_height(grid.cards.iter().map(|card| CardText::new(ctx, grid.kind, card, width).card_height(grid.kind, row_h)).fold(row_h, f32::max));
     }
     let slots = (0..grid.cards.len()).map(|i| layout.cell(area.width, i).translate(area.x, area.y)).collect();
     let trailing = grid.trailing.as_ref().map(|_| layout.cell(area.width, grid.cards.len()).translate(area.x, area.y));
@@ -450,7 +453,7 @@ fn paint_one_card<O: Copy + Eq + Hash, I: Copy + Hash>(
                 let text = CardText::new(ctx, kind, card, rect.width);
                 let pic_pad_x = if kind == CardGridKind::Taps { 6.0 } else if rect.width < 120.0 { 8.0 } else { 14.0 };
                 let (text_h, text_w) = (text.height(), (rect.width - text.pad_x * 2.0).max(8.0));
-                let pic_h = (rect.height - text.top - text_h - CardText::MARGIN).clamp(text.min_picture, 50.0);
+                let pic_h = (rect.height - text.top - text_h - CardText::MARGIN).clamp(CardText::MIN_PICTURE, 50.0);
                 let mut y = rect.y + text.top + (rect.height - text.top - (pic_h + if text_h > 0.0 { 4.0 + text_h } else { 0.0 })) * 0.5;
                 if let CardPicture::Opener { opener, key_parts } = card.picture {
                     paint_opener_picture(ctx, theme, Rect::new(rect.x + pic_pad_x, y, (rect.width - pic_pad_x * 2.0).max(8.0), pic_h), opener, key_parts);

@@ -790,4 +790,6 @@ quick-menu-or-finger-tap = または指タップ
 quick-menu-or-apple-pencil = またはApple Pencilで
 quick-menu-pen-button-note = ペンボタンがここで反応しない場合は、タブレット設定でキーを割り当ててからもう一度押してください。
 quick-menu-remove-named = { $name }を削除
+quick-menu-show-only-while-held = 押している間だけ表示
+quick-menu-while-held = 押している間
 workspace-tool-description-correct-line = ベクターの線を直接なぞって太く、細く、滑らかに、つまみ、描き直します

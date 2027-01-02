@@ -770,4 +770,6 @@ quick-menu-or-finger-tap = Ou um toque com os dedos
 quick-menu-or-apple-pencil = Ou com o Apple Pencil
 quick-menu-pen-button-note = Se um botão da caneta não fizer nada aqui, atribua a ele uma tecla nas configurações da mesa digitalizadora e pressione-o novamente.
 quick-menu-remove-named = Remover { $name }
+quick-menu-show-only-while-held = Mostrar só enquanto pressionado
+quick-menu-while-held = Enquanto pressionado
 workspace-tool-description-correct-line = Engrosse, afine, suavize, belisque ou redesenhe traços vetoriais diretamente na linha
