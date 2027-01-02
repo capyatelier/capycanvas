@@ -51,14 +51,14 @@ pub(crate) fn tiles(engine: &CanvasEngine<WgpuRasterizer>) -> BTreeMap<TileKey, 
         .collect()
 }
 
-pub(crate) fn engine(doc: Document, brush: BrushSnapshot, extent: [u32; 2], feedback: bool) -> (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>) {
+pub(crate) fn engine(doc: Document, brush: BrushSnapshot, extent: [u32; 2], feedback: bool) -> (InputProducer<PenEvent>, Box<CanvasEngine<WgpuRasterizer>>) {
     let r = crate::memory::memory_tests::renderer(
         doc.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() },
     )
     .unwrap();
     let (input, consumer) = input_queue(256);
-    let mut engine = CanvasEngine::new(r, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+    let mut engine = Box::new(CanvasEngine::new(r, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap());
     engine.set_brush(brush).unwrap();
     engine
         .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() })

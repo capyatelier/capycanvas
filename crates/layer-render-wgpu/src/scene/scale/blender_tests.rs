@@ -5,7 +5,7 @@ use layer_core::{BlenderKind, BrushSnapshot, DefaultBrushPreset, Point, Rect, Se
 use layer_render::{DabStyle, ViewState};
 use layer_engine::{CanvasEngine, InputProducer, InstantFeedbackConfig, PenEvent, SampleFlags, ViewTransform, input_queue};
 
-type Canvas = (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>);
+type Canvas = (InputProducer<PenEvent>, Box<CanvasEngine<WgpuRasterizer>>);
 
 const EXTENT: [u32; 2] = [640, 512];
 const HALF: [f32; 6] = [0.5, 0., 0., 0.5, 0., 0.];
@@ -39,7 +39,7 @@ fn canvas(doc: Document, document_to_surface: [f32; 6], reference: bool) -> Canv
     r.test.reference = reference;
     let (input, consumer) = input_queue(256);
     let (view, transform) = views(document_to_surface, 0);
-    let mut engine = CanvasEngine::new(r, doc, consumer, view, transform).unwrap();
+    let mut engine = Box::new(CanvasEngine::new(r, doc, consumer, view, transform).unwrap());
     engine.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, prediction_horizon_micros: 16_000, ..Default::default() }).unwrap();
     settle(&mut engine);
     (input, engine)

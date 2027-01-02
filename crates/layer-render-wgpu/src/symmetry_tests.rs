@@ -5,7 +5,7 @@ use layer_core::{BrushSnapshot, BrushStabilization, BrushTaper, DefaultBrushPres
 use layer_engine::{CanvasEngine, InputProducer, PenEvent};
 
 const EXTENT: [u32; 2] = [512, 512];
-pub(crate) type Canvas = (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>);
+pub(crate) type Canvas = (InputProducer<PenEvent>, Box<CanvasEngine<WgpuRasterizer>>);
 
 fn guide(mode: SymmetryMode, sections: u8) -> RulerGeometry { guide_at(256., mode, sections) }
 
