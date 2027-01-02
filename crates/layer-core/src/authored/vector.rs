@@ -24,7 +24,7 @@ mod tree;
 pub use balloon::{BalloonLinkSpec, BalloonMerge, OUTSIDE_CLIP, ResolvedAttachment, TextUpdate, baked_body_frame, clip_geometry_for_path, rect_clip};
 pub use tree::EncodedText;
 pub(crate) use tree::drawn_bounds;
-pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, portion, remap_origin_knots};
+pub use erase::{EraseMode, Eraser, Origin, Painted, build_subpath, carry_ink, portion, remap_origin_knots};
 pub use faces::{FaceLine, SealId, VectorFace, vector_face, vector_faces};
 pub use plan::{
     BindingId, CutMask, DrawPlan, ImageBinding, ItemEntry, Mask, MaskCache, MaskId, OutlineBudget,
@@ -314,6 +314,9 @@ impl InkProfile {
     }
     pub fn at(&self, segment: u32, t: f64) -> InkStop {
         let after = self.stops.partition_point(|s| (s.segment, f64::from(s.t)) <= (segment, t));
+        self.at_from(segment, t, after)
+    }
+    pub(crate) fn at_from(&self, segment: u32, t: f64, after: usize) -> InkStop {
         if after == 0 { return InkStop { segment, t: t as f32, ..self.stops[0] }; }
         let a = self.stops[after - 1];
         if after == self.stops.len() || (a.segment, f64::from(a.t)) == (segment, t) { return InkStop { segment, t: t as f32, ..a }; }
@@ -464,11 +467,12 @@ impl Style {
         self.entries.iter().map(|e| if let PaintEntry::Stroke(s) = e { s.reach() } else { 0. }).fold(0., f64::max)
     }
     pub fn translucent(&self) -> bool {
-        self.entries.iter().filter_map(|e| match e {
-            PaintEntry::Fill(f) => f.paint.rgb(),
-            PaintEntry::Stroke(s) => s.paint.rgb(),
-            PaintEntry::Opaque(_) => None,
-        }).any(|color| color.rgba[3] < 1.)
+        self.entries.iter().any(|e| match e {
+            PaintEntry::Fill(f) => f.paint.rgb().is_some_and(|c| c.rgba[3] < 1.),
+            PaintEntry::Stroke(s) => s.paint.rgb().is_some_and(|c| c.rgba[3] < 1.)
+                || s.ink_profile.as_deref().is_some_and(|ip| ip.stops().iter().any(|st| st.rgba[3] < 1. || st.flow < 1.)),
+            PaintEntry::Opaque(_) => false,
+        })
     }
     pub fn paints_like(&self, other: &Self) -> bool {
         self.entries.len() == other.entries.len() && self.entries.iter().zip(&other.entries).all(|entries| match entries {

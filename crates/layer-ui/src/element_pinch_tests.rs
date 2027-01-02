@@ -2539,3 +2539,124 @@ fn queued_finger_paint_taken_over_by_box_pinch_drops_start_pins_and_ink() {
     }
     assert!(!pin.papers.uploaded_tips.contains(&tip_id), "dropped pin must allow eviction");
 }
+
+#[test]
+fn ink_vector_pinch_mirror_leave_copy_anchor_move_and_overlap_sharing() {
+    use layer_core::authored::vector::{Anchor, AnchorRef, InkStop, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Stroke, Style, Subpath};
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_core::{Symmetry, SymmetryMode};
+
+    let red = [1., 0., 0., 1.];
+    let blue = [0., 0., 1., 1.];
+    let make_ink_line = |id: u64, pts: &[[f64; 2]]| {
+        let anchors: Vec<_> = pts.iter().copied().map(Anchor::corner).collect();
+        let geom = Arc::new(PathGeometry::new(vec![Subpath::new(&anchors, false)]).unwrap());
+        let mut stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, red).unwrap()), 10.0);
+        stroke.set_ink(vec![
+            InkStop { segment: 0, t: 0.0, rgba: red, flow: 1.0 },
+            InkStop { segment: 0, t: 1.0, rgba: blue, flow: 0.4 },
+        ], 1).unwrap();
+        PathItem::new(ItemId(id), geom, Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])))
+    };
+
+    let crossing = make_ink_line(1, &[[190., 200.], [230., 200.]]);
+    assert!(crossing.style.translucent());
+    let mirror = Symmetry { center: Point { x: 200., y: 200. }, axis: Point { x: 0., y: 1. }, mode: SymmetryMode::Mirror, sections: 2 };
+    let grouped = crate::session::figures::drawn_paths(&crossing, Some(mirror)).unwrap();
+    assert_eq!(grouped.len(), 1, "overlapping mirrored ink copies group into one compound path");
+    let gip = grouped[0].style.strokes().next().unwrap().ink_profile.as_deref().unwrap();
+    assert!((gip.at(0, 0.0).rgba[0] - 1.0).abs() < 1e-4 && (gip.at(0, 1.0).rgba[2] - 1.0).abs() < 1e-4);
+    assert!((gip.at(1, 0.0).rgba[2] - 1.0).abs() < 1e-4 && (gip.at(1, 1.0).rgba[0] - 1.0).abs() < 1e-4, "mirrored member reverses ink");
+
+    for keep_widths in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        invoke(&mut s, CommandId::FitCanvas);
+        s.state.settings.finger_drawing = FingerDrawing::Object;
+        s.state.settings.keep_outline_widths = keep_widths;
+        invoke(&mut s, CommandId::NewVectorLayer);
+        let layer = s.engine.document().working.occurrence.unwrap();
+        let rect_anchors = [[120., 120.], [340., 120.], [340., 320.], [120., 320.]].map(Anchor::corner);
+        let mut stroke = Stroke::new(Paint::color(RgbColor::new(RgbSpace::Srgb, red).unwrap()), 10.0);
+        stroke.set_ink(vec![
+            InkStop { segment: 0, t: 0.0, rgba: red, flow: 1.0 },
+            InkStop { segment: 1, t: 0.5, rgba: blue, flow: 0.0 },
+            InkStop { segment: 3, t: 1.0, rgba: blue, flow: 0.6 },
+        ], 4).unwrap();
+        let line = PathItem::new(
+            ItemId(7),
+            Arc::new(PathGeometry::new(vec![Subpath::new(&rect_anchors, true)]).unwrap()),
+            Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])),
+        );
+        let orig_ink = line.style.strokes().next().unwrap().ink_profile.clone().unwrap();
+        put_paths(&mut s, layer, vec![line]);
+        invoke(&mut s, CommandId::Move);
+        s.select_vector_items(layer, [ItemId(7)].into()).unwrap();
+
+        let undo0 = s.engine.undo_len();
+        let b0 = s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(ItemId(7)).unwrap();
+        let p0 = vector_inside_pair(&s);
+        let target = rotate_pair(p0, 1.6, 15_f32.to_radians(), [20., -10.]);
+        pinch_pair(&mut s, [10, 11], p0, &[(target, 180)], 100, 240);
+        let obj = s.engine.document().scene().vector_layer(layer).unwrap();
+        let after = obj.path_item(ItemId(7)).unwrap();
+        let after_stroke = after.style.strokes().next().unwrap();
+        assert!(Arc::ptr_eq(after_stroke.ink_profile.as_ref().unwrap(), &orig_ink), "pinch shares InkProfile Arc");
+        if keep_widths {
+            assert!((after_stroke.width - 10.0).abs() < 0.05);
+        } else {
+            assert!((after_stroke.width - 16.0).abs() < 0.8);
+        }
+        assert_eq!(s.engine.undo_len(), undo0 + 1, "keep_widths={keep_widths}: one Undo on pinch finish");
+        invoke(&mut s, CommandId::Undo);
+        assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().item_bounds(ItemId(7)).unwrap(), b0);
+        invoke(&mut s, CommandId::Redo);
+
+        let undo1 = s.engine.undo_len();
+        let p1 = vector_inside_pair(&s);
+        let moved = rotate_pair(p1, 1.4, 0., [15., 10.]);
+        finger_sample(&mut s, 20, ContactPhase::Down, p1[0], 300);
+        finger_sample(&mut s, 21, ContactPhase::Down, p1[1], 305);
+        finger_sample(&mut s, 20, ContactPhase::Move, moved[0], 340);
+        finger_sample(&mut s, 21, ContactPhase::Move, moved[1], 345);
+        finger_frames(&mut s, 350);
+        finger_sample(&mut s, 20, ContactPhase::Cancel, moved[0], 360);
+        finger_sample(&mut s, 21, ContactPhase::Cancel, moved[1], 365);
+        finger_frames(&mut s, 370);
+        assert_eq!(s.engine.undo_len(), undo1, "keep_widths={keep_widths}: no history on Cancel");
+
+        invoke(&mut s, CommandId::MoveLeaveCopy);
+        let edge_pt = s.engine.document().scene().vector_layer(layer).unwrap().path_item(ItemId(7)).unwrap().geometry.subpaths()[0].segment(0).point(0.5);
+        let grab_p = surface_at(&s, edge_pt);
+        let grab = [grab_p.x, grab_p.y];
+        let dragged = [grab[0] + 100., grab[1] + 45.];
+        finger_sample(&mut s, 30, ContactPhase::Down, grab, 500);
+        finger_sample(&mut s, 30, ContactPhase::Move, dragged, 700);
+        finger_frames(&mut s, 705);
+        finger_sample(&mut s, 30, ContactPhase::Up, dragged, 800);
+        finger_frames(&mut s, 810);
+        let (both_ids, a_ip_ptr) = {
+            let paths: Vec<_> = s.engine.document().scene().vector_layer(layer).unwrap().paths().map(|(_, p)| p).collect();
+            assert_eq!(paths.len(), 2, "Leave copy created second ink path");
+            let a_ip = paths[0].style.strokes().next().unwrap().ink_profile.as_ref().unwrap();
+            let b_ip = paths[1].style.strokes().next().unwrap().ink_profile.as_ref().unwrap();
+            assert!(Arc::ptr_eq(a_ip, b_ip), "Leave copy shares InkProfile Arc");
+            let moved_anchor = paths[0].with_anchors([(AnchorRef { subpath: 0, anchor: 1 }, Anchor::corner([380., 250.]))]).unwrap();
+            assert!(Arc::ptr_eq(moved_anchor.style.strokes().next().unwrap().ink_profile.as_ref().unwrap(), a_ip), "anchor move shares InkProfile Arc");
+            (paths.iter().map(|p| p.id).collect::<std::collections::BTreeSet<_>>(), Arc::as_ptr(a_ip))
+        };
+        s.select_vector_items(layer, both_ids).unwrap();
+        let undo2 = s.engine.undo_len();
+        let p2 = vector_inside_pair(&s);
+        let target2 = rotate_pair(p2, 1.25, 10_f32.to_radians(), [10., 10.]);
+        pinch_pair(&mut s, [40, 41], p2, &[(target2, 1000)], 900, 1060);
+        assert_eq!(s.engine.undo_len(), undo2 + 1, "keep_widths={keep_widths}: pinching original and copy is one Undo");
+        invoke(&mut s, CommandId::TransformFlipHorizontal);
+        let flipped: Vec<_> = s.engine.document().scene().vector_layer(layer).unwrap().paths().map(|(_, p)| p).collect();
+        assert_eq!(flipped.len(), 2);
+        for fp in &flipped {
+            let fp_ip = fp.style.strokes().next().unwrap().ink_profile.as_ref().unwrap();
+            assert_eq!(Arc::as_ptr(fp_ip), a_ip_ptr, "pinch and mirror of original and copy share InkProfile Arc");
+        }
+    }
+}

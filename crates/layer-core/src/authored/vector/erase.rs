@@ -426,6 +426,122 @@ fn build(subpath: &Subpath, piece: &[(usize, f64, f64)]) -> Subpath {
     })
 }
 
+const CHORD_STEPS: usize = 64;
+const STRAIGHT: [f64; CHORD_STEPS + 1] = {
+    let (mut t, mut i) = ([0.; CHORD_STEPS + 1], 1);
+    while i <= CHORD_STEPS { let u = i as f64 / CHORD_STEPS as f64; t[i] = u * u * (3. - 2. * u); i += 1; }
+    t
+};
+fn chord_table(seg: Segment) -> ([f64; CHORD_STEPS + 1], f64) {
+    if seg.is_line() { return (STRAIGHT, (seg.to[0] - seg.from[0]).hypot(seg.to[1] - seg.from[1])); }
+    let (mut t, mut prev) = ([0.; CHORD_STEPS + 1], seg.from);
+    for i in 1..=CHORD_STEPS { let p = seg.point(i as f64 / CHORD_STEPS as f64); t[i] = t[i - 1] + (p[0] - prev[0]).hypot(p[1] - prev[1]); prev = p; }
+    let len = t[CHORD_STEPS];
+    if len > 0. { for v in &mut t { *v /= len; } t[CHORD_STEPS] = 1.; }
+    (t, len)
+}
+fn table_frac(t: &[f64; CHORD_STEPS + 1], u: f64) -> f64 {
+    let x = u.clamp(0., 1.) * CHORD_STEPS as f64;
+    let i = (x as usize).min(CHORD_STEPS - 1);
+    t[i] + (t[i + 1] - t[i]) * (x - i as f64)
+}
+fn table_t(t: &[f64; CHORD_STEPS + 1], u: f64) -> f64 {
+    if u <= 0. || u >= 1. { return u.clamp(0., 1.); }
+    let hi = t.partition_point(|&v| v < u).clamp(1, CHORD_STEPS);
+    let span = t[hi] - t[hi - 1];
+    ((hi - 1) as f64 + if span > 0. { (u - t[hi - 1]) / span } else { 0. }) / CHORD_STEPS as f64
+}
+fn spread_segment(slice: &mut [InkStop]) {
+    for i in (0..slice.len().saturating_sub(1)).rev() { if slice[i].t >= slice[i + 1].t { slice[i].t = slice[i + 1].t.next_down(); } }
+    if let Some(first) = slice.first_mut() && first.t < 0. { first.t = 0.; }
+    for i in 1..slice.len() { if slice[i].t <= slice[i - 1].t { slice[i].t = slice[i - 1].t.next_up(); } }
+}
+fn cum_fracs(segs: &[Segment]) -> (Vec<f64>, bool) {
+    let mut cum: Vec<f64> = std::iter::once(0.).chain(segs.iter().scan(0., |s, &g| { *s += chord_table(g).1; Some(*s) })).collect();
+    let total = *cum.last().unwrap();
+    if total == 0. { for (i, v) in cum.iter_mut().enumerate() { *v = i as f64 / segs.len() as f64; } }
+    else { for v in &mut cum { *v /= total; } *cum.last_mut().unwrap() = 1.; }
+    (cum, total == 0.)
+}
+
+pub fn carry_ink(ip: &InkProfile, src: &[Origin], first: u32, fit: Option<(&[Segment], &[Segment])>, out: &mut Vec<InkStop>) {
+    if src.is_empty() { return; }
+    let stops = ip.stops();
+    let slice_of = |o: Origin| {
+        let (lo, hi) = (o.from.min(o.to), o.from.max(o.to));
+        let s0 = stops.partition_point(|s| (s.segment, f64::from(s.t)) < (o.segment, lo));
+        (lo, hi, s0, s0 + stops[s0..].partition_point(|s| (s.segment, f64::from(s.t)) <= (o.segment, hi)))
+    };
+    let Some((old, new)) = fit else {
+        let linked = |a: Origin, b: Origin| (a.from == 0. && a.to == 1. && b.from == 0. && b.to == 1. && b.segment == a.segment + 1)
+            || (a.from == 1. && a.to == 0. && b.from == 1. && b.to == 0. && a.segment == b.segment + 1);
+        for (j, &o) in src.iter().enumerate() {
+            let ((dest, start), (lo, hi, s0, s1)) = ((first + j as u32, out.len()), slice_of(o));
+            let (sl, span, cut) = (&stops[s0..s1], o.to - o.from, lo > 0. || hi < 1.);
+            let pin = [cut || j == 0 || !linked(src[j - 1], o), cut || j + 1 == src.len() || !linked(o, src[j + 1])];
+            if span == 0. {
+                let v = ip.at_from(o.segment, lo, s1);
+                out.extend([0., 1.].into_iter().zip(pin).filter(|&(_, p)| p).map(|(t, _)| InkStop { segment: dest, t, ..v }));
+            } else {
+                let (rev, has_lo, has_hi) = (span < 0., sl.first().is_some_and(|s| f64::from(s.t) == lo), sl.last().is_some_and(|s| f64::from(s.t) == hi));
+                if pin[0] && !(if rev { has_hi } else { has_lo }) { out.push(InkStop { segment: dest, t: 0., ..ip.at_from(o.segment, o.from, if rev { s1 } else { s0 }) }); }
+                for k in 0..sl.len() {
+                    let s = sl[if rev { sl.len() - 1 - k } else { k }];
+                    out.push(InkStop { segment: dest, t: if o.from == 0. && o.to == 1. { s.t } else { ((f64::from(s.t) - o.from) / span).clamp(0., 1.) as f32 + 0. }, ..s });
+                }
+                if pin[1] && !(if rev { has_lo } else { has_hi }) { out.push(InkStop { segment: dest, t: 1., ..ip.at_from(o.segment, o.to, if rev { s0 } else { s1 }) }); }
+            }
+            spread_segment(&mut out[start..]);
+        }
+        return;
+    };
+    if new.is_empty() || old.len() != src.len() { return; }
+    let ((old_cum, old_col), (new_cum, new_col)) = (cum_fracs(old), cum_fracs(new));
+    let mut samples: Vec<(f64, InkStop)> = Vec::new();
+    let mut add = |place: f64, stop: InkStop| if samples.last().is_none_or(|&(p, s)| (p, s.rgba, s.flow) != (place, stop.rgba, stop.flow)) { samples.push((place, stop)); };
+    for (i, &origin) in src.iter().enumerate() {
+        let (a, b, span) = (old_cum[i], old_cum[i + 1], origin.to - origin.from);
+        add(a, ip.at(origin.segment, origin.from));
+        if span != 0. {
+            let (lo, hi, s0, s1) = slice_of(origin);
+            let sl = &stops[s0..s1];
+            let inner = &sl[usize::from(sl.first().is_some_and(|s| f64::from(s.t) == lo))..sl.len() - usize::from(sl.last().is_some_and(|s| f64::from(s.t) == hi))];
+            let table = (!old_col && b > a && !inner.is_empty()).then(|| chord_table(old[i]).0);
+            for k in 0..inner.len() {
+                let stop = inner[if span < 0. { inner.len() - 1 - k } else { k }];
+                let u = (f64::from(stop.t) - origin.from) / span;
+                add((a + (b - a) * table.as_ref().map_or(u, |tab| table_frac(tab, u))).clamp(a, b), stop);
+            }
+        }
+        add(b, ip.at(origin.segment, origin.to));
+    }
+    let bounds: Vec<_> = new_cum.iter().map(|&place| {
+        let lo = samples.partition_point(|&(p, _)| p < place);
+        let hi = lo + samples[lo..].partition_point(|&(p, _)| p <= place);
+        let mid = (lo == hi).then(|| {
+            let i = old_cum.partition_point(|&v| v <= place).saturating_sub(1).min(old.len() - 1);
+            let share = (place - old_cum[i]) / (old_cum[i + 1] - old_cum[i]);
+            ip.at(src[i].segment, src[i].from + (src[i].to - src[i].from) * if old_col { share } else { table_t(&chord_table(old[i]).0, share) })
+        });
+        (lo, hi, mid)
+    }).collect();
+    for j in 0..new.len() {
+        let (dest, seg_start, a, b) = (first + j as u32, out.len(), new_cum[j], new_cum[j + 1]);
+        let ((a_lo, a_hi, a_val), (b_lo, b_hi, b_val)) = (bounds[j], bounds[j + 1]);
+        if a == b { let s = a_val.unwrap_or_else(|| samples[if a == 0. { a_lo } else { a_hi - 1 }].1); out.extend([0., 1.].map(|t| InkStop { segment: dest, t, ..s })); continue; }
+        if let Some(stop) = a_val { out.push(InkStop { segment: dest, t: 0., ..stop }); }
+        else { out.extend(samples[if a == 0. { a_lo } else { a_hi - 1 }..a_hi].iter().map(|&(_, s)| InkStop { segment: dest, t: 0., ..s })); }
+        let table = (!new_col && a_hi < b_lo).then(|| chord_table(new[j]).0);
+        for &(place, stop) in &samples[a_hi..b_lo] {
+            let share = (place - a) / (b - a);
+            out.push(InkStop { segment: dest, t: table.as_ref().map_or(share, |tab| table_t(tab, share)).clamp(0., 1.) as f32 + 0., ..stop });
+        }
+        if let Some(stop) = b_val { out.push(InkStop { segment: dest, t: 1., ..stop }); }
+        else { out.extend(samples[b_lo..if b == 1. || b_hi - b_lo == 1 { b_hi } else { b_hi - 1 }].iter().map(|&(_, s)| InkStop { segment: dest, t: 1., ..s })); }
+        spread_segment(&mut out[seg_start..]);
+    }
+}
+
 pub fn remap_origin_knots(profile: &WidthProfile, origin: Origin, new_seg: u32, pin: bool, push: &mut impl FnMut(WidthKnot)) {
     let span = origin.to - origin.from;
     let pin = pin || origin.from > 0. || origin.to < 1.;
@@ -526,10 +642,11 @@ impl PathItem {
             }
             base += subpath.segment_count() as u32;
         }
-        Some(outputs.into_iter().filter(|(subpaths, _, _)| !subpaths.is_empty()).filter_map(|(subpaths, origins, pinned)| {
-            let geometry = PathGeometry::new(subpaths).ok()?;
-            Some(PathItem { style: self.restyled_profiles(|p| remap(p, &origins, &pinned)), ..self.with_geometry(Arc::new(geometry)) })
-        }).collect())
+        outputs.into_iter().filter(|(subpaths, _, _)| !subpaths.is_empty()).map(|(subpaths, origins, pinned)| {
+            let geometry = PathGeometry::new(subpaths)?;
+            let style = self.restyled_profiles(geometry.segment_count(), |p| remap(p, &origins, &pinned), |ip| { let mut s = Vec::new(); carry_ink(ip, &origins, 0, None, &mut s); s })?;
+            Ok(PathItem { style, ..self.with_geometry(Arc::new(geometry)) })
+        }).collect::<Result<Vec<_>, &'static str>>().ok()
     }
 }
 

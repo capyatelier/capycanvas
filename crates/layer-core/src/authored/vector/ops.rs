@@ -1,11 +1,12 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-enum Span<'a> { Part { profile: Option<&'a WidthProfile>, scale: f64, segment: u32, from: f64, to: f64 }, Bridge { to: Option<usize> } }
+enum Span<'a> { Part { stroke: Option<&'a Stroke>, scale: f64, segment: u32, from: f64, to: f64 }, Bridge { to: Option<usize> } }
 
 impl Span<'_> {
     fn ends(&self) -> Option<[[f64; 2]; 2]> {
-        let Self::Part { profile, scale, segment, from, to } = *self else { return None };
+        let Self::Part { stroke, scale, segment, from, to } = *self else { return None };
+        let profile = stroke.and_then(|s| s.profile.as_deref());
         let width = |t: f64| {
             let [l, r] = profile.map_or([1., 1.], |p| p.at(segment, t));
             let [l, r] = if from > to { [r, l] } else { [l, r] };
@@ -15,8 +16,8 @@ impl Span<'_> {
     }
 }
 
-fn whole<'a>(profile: Option<&'a WidthProfile>, scale: f64, segments: std::ops::Range<u32>) -> impl Iterator<Item = Span<'a>> {
-    segments.map(move |segment| Span::Part { profile, scale, segment, from: 0., to: 1. })
+fn whole<'a>(stroke: Option<&'a Stroke>, scale: f64, segments: std::ops::Range<u32>) -> impl Iterator<Item = Span<'a>> {
+    segments.map(move |segment| Span::Part { stroke, scale, segment, from: 0., to: 1. })
 }
 
 fn simplified(knots: Vec<WidthKnot>) -> Vec<WidthKnot> {
@@ -37,17 +38,17 @@ fn simplified(knots: Vec<WidthKnot>) -> Vec<WidthKnot> {
 }
 
 fn profile(spans: &[Span]) -> Option<WidthProfile> {
-    let plain = |span: &Span| matches!(span, Span::Bridge { .. } | Span::Part { profile: None, .. }) && span.ends().is_none_or(|[a, b]| a == [1.; 2] && b == [1.; 2]);
+    let plain = |span: &Span| matches!(span, Span::Bridge { .. } | Span::Part { stroke: None, .. } | Span::Part { stroke: Some(Stroke { profile: None, .. }), .. }) && span.ends().is_none_or(|[a, b]| a == [1.; 2] && b == [1.; 2]);
     if spans.iter().all(plain) { return None; }
     let ends: Vec<Option<[[f64; 2]; 2]>> = spans.iter().map(Span::ends).collect();
     let mut knots = Vec::new();
     for (j, span) in spans.iter().enumerate() {
         let index = j as u32;
         match *span {
-            Span::Part { profile, scale, segment, from, to } => {
+            Span::Part { stroke, scale, segment, from, to } => {
                 let [start, end] = ends[j].unwrap();
                 knots.push(WidthKnot::new(index, 0., start[0], start[1]));
-                if let Some(profile) = profile {
+                if let Some(profile) = stroke.and_then(|s| s.profile.as_deref()) {
                     let (lo, hi) = (from.min(to), from.max(to));
                     let mut inner: Vec<WidthKnot> = profile.knots().iter().filter(|k| k.segment() == segment && k.t() > lo && k.t() < hi).map(|k| {
                         let [l, r] = if from > to { [k.right(), k.left()] } else { [k.left(), k.right()] };
@@ -69,25 +70,65 @@ fn profile(spans: &[Span]) -> Option<WidthProfile> {
     WidthProfile::new(simplified(knots)).ok()
 }
 
+fn convert_stop(stop: InkStop, src: crate::color::RgbSpace, dst: crate::color::RgbSpace) -> Result<InkStop, &'static str> {
+    if src == dst { return Ok(stop); }
+    let [r, g, b] = crate::color::rgb::apply(src.linear_transform(dst), [stop.rgba[0], stop.rgba[1], stop.rgba[2]].map(f64::from));
+    let rgba = [r as f32, g as f32, b as f32, stop.rgba[3]];
+    rgba.iter().all(|v| v.is_finite()).then_some(InkStop { rgba, ..stop }).ok_or("Ink color exceeds supported color range")
+}
+fn marked(s: Option<&Stroke>) -> Option<(crate::color::RgbSpace, &InkProfile)> {
+    s.and_then(|s| match s.paint { Paint::Color { color, .. } => s.ink_profile.as_deref().map(|ip| (color.space, ip)), _ => None })
+}
+fn ink_profile(dest: &Stroke, spans: &[Span], segs: usize, other_marked: bool) -> Result<Option<Vec<InkStop>>, &'static str> {
+    let Paint::Color { color: dc, .. } = dest.paint else { return Ok(None); };
+    if dest.ink_profile.is_none() && !other_marked { return Ok(None); }
+    if segs == 0 { return Ok(Some(Vec::new())); }
+    let plain_rgba = |s: Option<&Stroke>| s.and_then(|s| s.paint.rgb()).unwrap_or(dc).linear_in(dc.space).map_err(|_| "Ink color exceeds supported color range");
+    let (mut stops, mut i) = (Vec::new(), 0usize);
+    while i < spans.len() {
+        match spans[i] {
+            Span::Bridge { to } => {
+                if let Some(k) = to && let Span::Part { stroke, segment, from, .. } = spans[k] {
+                    let s = if let Some((sp, ip)) = marked(stroke) { convert_stop(ip.at(segment, from), sp, dc.space)? } else { InkStop { segment: 0, t: 0., rgba: plain_rgba(stroke)?, flow: 1. } };
+                    stops.push(InkStop { segment: i as u32, t: 1., ..s });
+                }
+                i += 1;
+            }
+            Span::Part { stroke, from, to, .. } => if let Some((sp, ip)) = marked(stroke) {
+                let (ptr, fwd, first, mut run) = (stroke.unwrap(), from <= to, i as u32, Vec::new());
+                while let Some(Span::Part { stroke: Some(s), segment, from: f, to: t, .. }) = spans.get(i).copied() && std::ptr::eq(s, ptr) && (f <= t) == fwd { run.push(Origin { segment, from: f, to: t }); i += 1; }
+                let before = stops.len();
+                carry_ink(ip, &run, first, None, &mut stops);
+                if sp != dc.space { for st in &mut stops[before..] { *st = convert_stop(*st, sp, dc.space)?; } }
+            } else {
+                let (rgba, first) = (plain_rgba(stroke)?, i as u32);
+                i += 1;
+                while let Some(Span::Part { stroke: s, .. }) = spans.get(i).copied() && marked(s).is_none() && plain_rgba(s)? == rgba { i += 1; }
+                stops.extend([InkStop { segment: first, t: 0., rgba, flow: 1. }, InkStop { segment: (i - 1) as u32, t: 1., rgba, flow: 1. }]);
+            },
+        }
+    }
+    Ok(Some(stops))
+}
+
 fn rebased(width: f64, others: impl IntoIterator<Item = f64>) -> f64 {
     if width > 0. { width } else { others.into_iter().find(|w| *w > 0.).unwrap_or(width) }
 }
 
 fn relative(width: f64, base: f64) -> f64 { if base > 0. { width / base } else { 1. } }
 
-fn stroke_width(path: &PathItem) -> Option<(f64, Option<&WidthProfile>)> {
-    path.style.strokes().next().map(|stroke| (stroke.width, stroke.profile.as_deref()))
-}
-
 impl PathItem {
-    fn with_spans<'a>(&'a self, geometry: PathGeometry, spans: impl Fn(Option<&'a WidthProfile>, f64) -> (f64, Vec<Span<'a>>)) -> Result<Self, &'static str> {
-        let entries = self.style.entries.iter().map(|entry| match entry {
+    fn with_spans<'a>(&'a self, geometry: PathGeometry, other_marked: bool, spans: impl Fn(&'a Stroke) -> (f64, Vec<Span<'a>>)) -> Result<Self, &'static str> {
+        let segs = geometry.segment_count();
+        let entries = self.style.entries.iter().map(|entry| Ok(match entry {
             PaintEntry::Stroke(stroke) => {
-                let (width, spans) = spans(stroke.profile.as_deref(), stroke.width);
-                PaintEntry::Stroke(Stroke { width, profile: profile(&spans).map(Arc::new), ..stroke.clone() })
+                let (width, spans) = spans(stroke);
+                let mut next = Stroke { width, profile: profile(&spans).map(Arc::new), ..stroke.clone() };
+                if let Some(stops) = ink_profile(stroke, &spans, segs, other_marked)? { next.set_ink(stops, segs)?; }
+                PaintEntry::Stroke(next)
             }
             other => other.clone(),
-        }).collect();
+        })).collect::<Result<Vec<_>, &'static str>>()?;
         Ok(PathItem { style: Arc::new(Style::new(entries)), ..self.with_geometry(Arc::new(geometry)) })
     }
     fn segment_ranges(&self) -> Vec<std::ops::Range<u32>> {
@@ -100,23 +141,23 @@ impl PathItem {
             Subpath::new(&anchors, subpath.closed)
         }).collect();
         let closed: Vec<bool> = self.geometry.subpaths().iter().map(|s| s.closed && s.segment_count() > 0).collect();
-        self.with_spans(PathGeometry::new(subpaths)?, |profile, width| (width, ranges.iter().zip(&closed).flat_map(|(range, &closed)| {
+        self.with_spans(PathGeometry::new(subpaths)?, false, |stroke| (stroke.width, ranges.iter().zip(&closed).flat_map(|(range, &closed)| {
             let open = if closed { range.start..range.end - 1 } else { range.clone() };
-            open.rev().chain(closed.then(|| range.end - 1)).map(move |segment| Span::Part { profile, scale: 1., segment, from: 1., to: 0. })
+            open.rev().chain(closed.then(|| range.end - 1)).map(move |segment| Span::Part { stroke: Some(stroke), scale: 1., segment, from: 1., to: 0. })
         }).collect()))
     }
     pub fn closed(&self) -> Result<Self, &'static str> {
         let ranges = self.segment_ranges();
         let closing: Vec<bool> = self.geometry.subpaths().iter().map(|s| !s.closed && s.len() >= 2).collect();
         let subpaths = self.geometry.subpaths().iter().zip(&closing).map(|(s, &close)| Subpath::new(&s.to_vec(), s.closed || close)).collect();
-        self.with_spans(PathGeometry::new(subpaths)?, |profile, width| {
+        self.with_spans(PathGeometry::new(subpaths)?, false, |stroke| {
             let mut spans = Vec::new();
             for (range, &close) in ranges.iter().zip(&closing) {
                 let first = spans.len();
-                spans.extend(whole(profile, 1., range.clone()));
+                spans.extend(whole(Some(stroke), 1., range.clone()));
                 if close { spans.push(Span::Bridge { to: Some(first) }); }
             }
-            (width, spans)
+            (stroke.width, spans)
         })
     }
     pub fn can_close(&self) -> bool { self.geometry.subpaths().iter().any(|s| !s.closed && s.len() >= 2) }
@@ -163,7 +204,7 @@ impl PathItem {
         let groups: Vec<Vec<usize>> = if self.geometry.subpaths().len() > 1 { vec![(0..built.len()).collect()] } else { (0..built.len()).map(|i| vec![i]).collect() };
         groups.into_iter().map(|group| {
             let geometry = PathGeometry::new(group.iter().map(|&i| built[i].0.clone()).collect())?;
-            self.with_spans(geometry, |profile, width| (width, group.iter().flat_map(|&i| built[i].1.iter().map(move |&segment| Span::Part { profile, scale: 1., segment, from: 0., to: 1. })).collect()))
+            self.with_spans(geometry, false, |stroke| (stroke.width, group.iter().flat_map(|&i| built[i].1.iter().map(move |&segment| Span::Part { stroke: Some(stroke), scale: 1., segment, from: 0., to: 1. })).collect()))
         }).collect()
     }
     pub fn open_ends(&self) -> Option<[[f64; 2]; 2]> {
@@ -204,27 +245,28 @@ impl PathItem {
         anchors.extend(rest);
         let geometry = PathGeometry::new(vec![Subpath::new(&anchors, false)])?;
         let (count_a, count_b) = (first.segment_count() as u32, second.segment_count() as u32);
-        let other_stroke = stroke_width(&b);
-        a.with_spans(geometry, |profile, width| {
-            let (other_width, other) = other_stroke.unwrap_or((width, None));
-            let base = rebased(width, [other_width]);
-            (base, whole(profile, relative(width, base), 0..count_a).chain((!touching).then_some(Span::Bridge { to: None })).chain(whole(other, relative(other_width, base), 0..count_b)).collect())
+        let other_stroke = b.style.strokes().next();
+        a.with_spans(geometry, count_b > 0 && marked(other_stroke).is_some(), |stroke| {
+            let other_width = other_stroke.map_or(stroke.width, |s| s.width);
+            let base = rebased(stroke.width, [other_width]);
+            (base, whole(Some(stroke), relative(stroke.width, base), 0..count_a).chain((!touching).then_some(Span::Bridge { to: None })).chain(whole(other_stroke, relative(other_width, base), 0..count_b)).collect())
         })
     }
     pub fn compound(paths: &[PathItem]) -> Result<Self, &'static str> {
         let base = paths.first().ok_or("Select paths first")?;
         let geometry = PathGeometry::new(paths.iter().flat_map(|p| p.geometry.subpaths().iter().cloned()).collect())?;
-        let combined = base.with_spans(geometry, |profile, width| {
-            let widths: Vec<(f64, Option<&WidthProfile>)> = paths.iter().enumerate().map(|(i, path)| if i == 0 { (width, profile) } else { stroke_width(path).unwrap_or((width, None)) }).collect();
-            let base = rebased(width, widths.iter().map(|(w, _)| *w));
-            (base, paths.iter().zip(&widths).flat_map(|(path, &(w, other))| whole(other, relative(w, base), 0..path.geometry.segment_count() as u32)).collect())
+        let others: Vec<_> = base.style.strokes().next().map(|_| paths[1..].iter().map(|p| p.style.strokes().next()).collect()).unwrap_or_default();
+        let other_marked = paths[1..].iter().zip(&others).any(|(p, &s)| p.geometry.segment_count() > 0 && marked(s).is_some());
+        let combined = base.with_spans(geometry, other_marked, |stroke| {
+            let base_w = rebased(stroke.width, others.iter().map(|s| s.map_or(stroke.width, |s| s.width)));
+            (base_w, paths.iter().enumerate().flat_map(|(i, p)| { let s = if i == 0 { Some(stroke) } else { others[i - 1] }; whole(s, relative(s.map_or(stroke.width, |s| s.width), base_w), 0..p.geometry.segment_count() as u32) }).collect())
         })?;
         Ok(PathItem { fill_rule: FillRule::EvenOdd, ..combined })
     }
     pub fn released(&self) -> Result<Vec<Self>, &'static str> {
         if self.geometry.subpaths().len() == 1 { return Ok(vec![self.clone()]); }
         self.geometry.subpaths().iter().zip(self.segment_ranges()).map(|(subpath, range)| {
-            self.with_spans(PathGeometry::new(vec![subpath.clone()])?, |profile, width| (width, whole(profile, 1., range.clone()).collect()))
+            self.with_spans(PathGeometry::new(vec![subpath.clone()])?, false, |stroke| (stroke.width, whole(Some(stroke), 1., range.clone()).collect()))
         }).collect()
     }
 }

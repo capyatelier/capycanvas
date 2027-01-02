@@ -23,12 +23,17 @@ impl PathItem {
     fn bases(&self) -> Vec<u32> {
         self.geometry.subpaths().iter().scan(0u32, |base, subpath| { let at = *base; *base += subpath.segment_count() as u32; Some(at) }).collect()
     }
-    pub fn restyled_profiles(&self, remap: impl Fn(&WidthProfile) -> Option<WidthProfile>) -> Arc<Style> {
-        if self.style.strokes().all(|stroke| stroke.profile.is_none()) { return self.style.clone(); }
-        Arc::new(Style::new(self.style.entries.iter().map(|entry| match entry {
-            PaintEntry::Stroke(stroke) => PaintEntry::Stroke(Stroke { profile: stroke.profile.as_deref().and_then(&remap).map(Arc::new), ..stroke.clone() }),
+    pub fn restyled_profiles(&self, segments: usize, width: impl Fn(&WidthProfile) -> Option<WidthProfile>, ink: impl Fn(&InkProfile) -> Vec<InkStop>) -> Result<Arc<Style>, &'static str> {
+        if self.style.strokes().all(|s| s.profile.is_none() && s.ink_profile.is_none()) { return Ok(self.style.clone()); }
+        let entries = self.style.entries.iter().map(|entry| Ok(match entry {
+            PaintEntry::Stroke(stroke) => {
+                let mut next = Stroke { profile: stroke.profile.as_deref().and_then(&width).map(Arc::new), ..stroke.clone() };
+                if let Some(ip) = stroke.ink_profile.as_deref() { next.set_ink(ink(ip), segments)?; }
+                PaintEntry::Stroke(next)
+            }
             other => other.clone(),
-        }).collect()))
+        })).collect::<Result<Vec<_>, &'static str>>()?;
+        Ok(Arc::new(Style::new(entries)))
     }
     pub fn nearest_segment(&self, point: [f64; 2], tolerance: f64) -> Option<SegmentHit> {
         self.nearest_segment_within(point, tolerance, f64::INFINITY)
@@ -89,8 +94,9 @@ impl PathItem {
         anchors.insert(a + 1, Anchor::new(left.to, offset(left.to, left.control[1]), offset(left.to, right.control[0]), AnchorKind::SMOOTH));
         let mut subpaths = self.geometry.subpaths().to_vec();
         subpaths[subpath as usize] = Subpath::new(&anchors, source.closed);
+        let geometry = PathGeometry::new(subpaths)?;
         let split = self.bases()[subpath as usize] + segment;
-        let style = self.restyled_profiles(|profile| {
+        let style = self.restyled_profiles(geometry.segment_count(), |profile| {
             let [l, r] = profile.at(split, t);
             let mut knots: Vec<WidthKnot> = profile.knots().iter().map(|k| match k.segment().cmp(&split) {
                 std::cmp::Ordering::Less => *k,
@@ -102,8 +108,13 @@ impl PathItem {
             knots.sort_by(|a, b| (a.segment(), a.t()).partial_cmp(&(b.segment(), b.t())).unwrap());
             knots.dedup_by(|a, b| (a.segment(), a.t()) == (b.segment(), b.t()));
             WidthProfile::new(knots).ok()
-        });
-        Ok(PathItem { style, ..self.with_geometry(Arc::new(PathGeometry::new(subpaths)?)) })
+        }, |ip| {
+            let mut stops = ip.stops()[..ip.stops().partition_point(|s| s.segment < split)].to_vec();
+            carry_ink(ip, &[Origin { segment: split, from: 0., to: t }, Origin { segment: split, from: t, to: 1. }], split, None, &mut stops);
+            stops.extend(ip.stops()[ip.stops().partition_point(|s| s.segment <= split)..].iter().map(|s| InkStop { segment: s.segment + 1, ..*s }));
+            stops
+        })?;
+        Ok(PathItem { style, ..self.with_geometry(Arc::new(geometry)) })
     }
     pub fn without_anchors(&self, removed: &BTreeSet<AnchorRef>) -> Result<Option<Self>, &'static str> {
         let bases = self.bases();
@@ -115,7 +126,7 @@ impl PathItem {
         }).collect();
         if pieces.is_empty() { return Ok(None); }
         let geometry = PathGeometry::new(pieces.iter().map(|(subpath, _, kept, closed)| Subpath::new(&kept.iter().map(|&i| *subpath.anchor(i)).collect::<Vec<_>>(), *closed)).collect())?;
-        let style = self.restyled_profiles(|profile| {
+        let style = self.restyled_profiles(geometry.segment_count(), |profile| {
             let mut knots: Vec<WidthKnot> = Vec::new();
             let mut push = |knot: WidthKnot| if knots.last().is_none_or(|last| (last.segment(), last.t()) < (knot.segment(), knot.t())) { knots.push(knot); };
             let mut base = 0u32;
@@ -147,7 +158,25 @@ impl PathItem {
                 knots.push(WidthKnot::new(0, 0., l, r));
             }
             WidthProfile::new(knots).ok()
-        });
+        }, |ip| {
+            let (mut stops, mut run, mut run_first, mut base) = (Vec::new(), Vec::new(), 0u32, 0u32);
+            let flush = |run: &mut Vec<Origin>, first: u32, stops: &mut Vec<InkStop>| if !run.is_empty() { carry_ink(ip, run, first, None, stops); run.clear(); };
+            for ((subpath, origin, kept, closed), new_sub) in pieces.iter().zip(geometry.subpaths()) {
+                let (n, count) = (subpath.len(), if *closed { kept.len() } else { kept.len() - 1 });
+                for i in 0..count {
+                    let (from, to, dest) = (kept[i], kept.get(i + 1).copied().unwrap_or(kept[0] + n), base + i as u32);
+                    if to - from == 1 { if run.is_empty() { run_first = dest; } run.push(Origin { segment: origin + (from % n) as u32, from: 0., to: 1. }); }
+                    else {
+                        flush(&mut run, run_first, &mut stops);
+                        let (src, seg): (Vec<_>, Vec<_>) = (from..to).map(|q| (Origin { segment: origin + (q % n) as u32, from: 0., to: 1. }, subpath.segment(q % n))).unzip();
+                        carry_ink(ip, &src, dest, Some((&seg, &[new_sub.segment(i)])), &mut stops);
+                    }
+                }
+                flush(&mut run, run_first, &mut stops);
+                base += count as u32;
+            }
+            stops
+        })?;
         Ok(Some(PathItem { style, ..self.with_geometry(Arc::new(geometry)) }))
     }
     pub fn with_anchor_kind_switched(&self, at: AnchorRef) -> Result<Self, &'static str> {

@@ -644,7 +644,7 @@ fn remap_profiles_after_splice(orig: &PathItem, curve: &SubpathCurve, emitted: &
     let old_count = curve.segment_count() as u32;
     let delta = emitted.len() as i64 - old_count as i64;
     let (sub_lo, sub_hi) = (curve.seg_base, curve.seg_base + old_count);
-    orig.restyled_profiles(|prof| {
+    orig.restyled_profiles((orig.geometry.segment_count() as i64 + delta).max(0) as usize, |prof| {
         let mut knots: Vec<WidthKnot> = Vec::with_capacity(prof.knots().len() + 16);
         let start_k = prof.knots().partition_point(|k| k.segment() < sub_lo);
         knots.extend_from_slice(&prof.knots()[..start_k]);
@@ -698,7 +698,7 @@ fn remap_profiles_after_splice(orig: &PathItem, curve: &SubpathCurve, emitted: &
             push(WidthKnot::new((k.segment() as i64 + delta).max(0) as u32, k.t(), k.left(), k.right()));
         }
         WidthProfile::new(knots).ok()
-    })
+    }, |ink| ink.stops().to_vec()).unwrap_or_else(|_| orig.style.clone())
 }
 
 pub(crate) fn splice_subpath_spans(orig: &PathItem, curve: &SubpathCurve, spans: &[ReplacementSpan], screen_scale: f64) -> Option<PathItem> {
