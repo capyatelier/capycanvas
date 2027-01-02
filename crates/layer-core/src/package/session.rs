@@ -74,10 +74,14 @@ impl Editor {
         Ok(())
     }
     pub fn capture_session(&self,capture:ArtworkCapture)->Result<EditorCapture,crate::DocumentError> {
-        let Editor {document,undo,redo,checkpoint:edit_checkpoint,next_checkpoint,..}=self;
+        self.capture_session_from(&self.document,capture)
+    }
+    pub fn capture_session_from(&self,document:&Document,capture:ArtworkCapture)->Result<EditorCapture,crate::DocumentError> {
+        let Editor {document:live,undo,redo,checkpoint:edit_checkpoint,next_checkpoint,..}=self;
         let Document {artwork,working,revision,owner,..}=document;
         let checkpoint=capture.checkpoint;
-        if checkpoint.document!=artwork.id || checkpoint.owner!=*owner
+        if artwork.id!=live.artwork.id || *owner!=live.owner
+            || checkpoint.document!=artwork.id || checkpoint.owner!=*owner
             || checkpoint.artwork_generation!=*revision || checkpoint.working_generation!=working.generation
             || checkpoint.edit_checkpoint!=*edit_checkpoint {return Err(crate::DocumentError::InvalidLayerOperation("Session capture is stale"));}
         let mut doc_roots = crate::RootInventory::default();

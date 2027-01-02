@@ -54,6 +54,7 @@ impl ObjectEditing {
     pub fn nudging(&self) -> bool { self.gesture.as_ref().is_some_and(|gesture| gesture.nudge.is_some()) }
     pub fn busy(&self) -> bool { self.gesture.is_some() }
     pub fn placing(&self) -> bool { self.placement.is_some() }
+    pub(super) fn placement_inverse(&self) -> Option<&Edit> { self.placement.as_ref().map(|p| &p.inverse) }
     pub fn placement_step_state(&self) -> (bool, bool, bool) {
         self.placement.as_ref().map_or((false, false, false), |p| p.steps.state(|_| false))
     }
@@ -723,12 +724,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn finish_object_placement(&mut self, apply: bool) -> Result<(), String> {
         if !apply && self.mode_apply_pending() { self.discard_mode_actions(); }
         self.finish_object_gesture(false)?;
-        let Some(placement) = self.objects.placement.take() else { return Err("No active placement".into()); };
+        let Some(placement) = self.objects.placement.as_ref() else { return Err("No active placement".into()); };
         let doc = self.engine.document();
         let affines: Vec<_> = placement.objects.iter().filter_map(|h| Some((*h, doc.scene().object(*h)?.affine))).collect();
         let finish = (apply && affines.len() == placement.objects.len()).then(|| doc.set_image_object_affines_edit(&affines)).transpose().map_err(error)?;
-        if apply {self.engine.preview_edit(placement.inverse)}
-        else {self.engine.cancel_preview_edit(placement.inverse)}.map_err(error)?;
+        let inverse = placement.inverse.clone();
+        if apply { self.engine.preview_edit(inverse) } else { self.engine.cancel_preview_edit(inverse) }.map_err(error)?;
+        let placement = self.objects.placement.take().expect("active placement");
         self.engine.backend_mut().prepare_moving_layer(None);
         self.objects.changed = true;
         if let Some(finish) = finish { self.layer_edit(Edit::Batch(vec![placement.insert, finish]))?; }

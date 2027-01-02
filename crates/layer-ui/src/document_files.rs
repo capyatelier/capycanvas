@@ -982,7 +982,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let capture = match self.files.pinned.as_ref().filter(|(pinned, _)| *pinned == id) {
             Some((_, capture)) => capture.clone(),
             None => {
-                self.require_session_capture()?;
+                self.require_settled_capture()?;
                 self.engine.capture_artwork(self.state.document_file.epoch).map_err(error)?
             }
         };
@@ -1468,7 +1468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Err(FileFailure::InvalidSaveRequest.message(self.localization()));
         }
-        if !pinned { self.require_session_capture()?; }
+        if !pinned { self.require_settled_capture()?; }
         let capture = match self.files.pinned.take_if(|(pinned, _)| *pinned == id) {
             Some((_, capture)) => capture,
             None => self.engine.capture_artwork(self.state.document_file.epoch).map_err(error)?,
@@ -1852,8 +1852,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn copy_without(&self, draft: ActiveDraft) -> Option<std::borrow::Cow<'_, layer_core::Edit>> {
+        match draft {
+            ActiveDraft::Place => self.objects.placement_inverse().map(std::borrow::Cow::Borrowed),
+            ActiveDraft::ObjectDrag | ActiveDraft::ObjectMotion | ActiveDraft::EffectGesture
+            | ActiveDraft::BalloonPreview | ActiveDraft::SdrGesture | ActiveDraft::MoveLayer
+            | ActiveDraft::FillPreview | ActiveDraft::MaskMove | ActiveDraft::VisibilitySweep
+            | ActiveDraft::VectorErase | ActiveDraft::BalloonDrag | ActiveDraft::VectorMove
+            | ActiveDraft::TextPinch | ActiveDraft::ProvisionalAnchor => None,
+        }
+    }
+
+    pub(super) fn copy_document(&self) -> Result<std::borrow::Cow<'_, Document>, String> {
+        let mut clean: Option<Document> = None;
+        for draft in self.active_drafts() {
+            let inverse = self.copy_without(draft).ok_or_else(|| FileFailure::CanvasOperation.message(self.localization()))?;
+            clean.get_or_insert_with(|| self.engine.document().clone()).apply(inverse.into_owned()).map_err(error)?;
+        }
+        Ok(clean.map_or(std::borrow::Cow::Borrowed(self.engine.document()), std::borrow::Cow::Owned))
+    }
+
     pub(crate) fn require_raster_snapshot(&self) -> Result<(), String> {
         if self.holding_input() {
+            return Err(FileFailure::CanvasOperation.message(self.localization()));
+        }
+        self.require_settled_capture()
+    }
+
+    pub(crate) fn require_settled_capture(&self) -> Result<(), String> {
+        if self.active_drafts().next().is_some() {
             return Err(FileFailure::CanvasOperation.message(self.localization()));
         }
         self.require_session_capture()
@@ -1861,7 +1888,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn require_session_capture(&self) -> Result<(), String> {
         if self.painted_selections.busy() { return Err(FileFailure::SelectionCapture.message(self.localization())); }
-        if self.active_drafts().next().is_some()
+        if self.active_drafts().any(|draft| self.copy_without(draft).is_none())
             || self.targeted_curve_busy() || self.auto_levels.is_some()
             || self.eyedropper.calibration.as_ref().is_some_and(|calibration| calibration.request.is_some())
             || self.content_bounds.baking()

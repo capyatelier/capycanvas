@@ -322,7 +322,9 @@ impl<R:CanvasRenderer> UiSession<R> {
             _=>{},
         }
         let profiles=self.files.last_export.as_ref().and_then(|last|match &last.recipe.profile.profile {layer_core::color::ColorProfile::Icc(bytes)=>Some(layer_core::color::ColorProfile::Icc(bytes.clone())),_=>None}).into_iter().collect();
-        Ok(SessionCapture {editor:engine.capture_session(state.document_file.epoch).map_err(error)?,state:self.session_document_state(),profiles,editor_stamp:self.editor_stamp()})
+        let clean = self.copy_document()?;
+        let editor = engine.capture_session_from(state.document_file.epoch, &clean).map_err(error)?;
+        Ok(SessionCapture {editor,state:self.session_document_state(),profiles,editor_stamp:self.editor_stamp()})
     }
     pub fn restore_session(&mut self,restore:SessionRestore,recovered:bool,gallery_enabled:bool)->Result<UiChange,String> {
         self.require_document_snapshot_idle()?;
@@ -3002,9 +3004,16 @@ pub(crate) mod tests {
                 ActiveDraft::Place => {
                     seed_redo(&mut s);
                     let before = live_state(&s);
+                    let before_artwork = live_artwork(&s);
                     s.place_layer_sources(vec![("Photo".into(), img())], None, None).unwrap();
-                    assert!(s.active_drafts().any(|d| d == draft) && s.require_session_capture().is_err());
+                    assert!(s.active_drafts().any(|d| d == draft));
+                    assert!(s.require_session_capture().is_ok());
+                    assert!(s.require_settled_capture().is_err());
+                    assert!(s.require_raster_snapshot().is_err());
                     assert!(s.objects.placing());
+                    let captured = s.capture_session().unwrap();
+                    assert_eq!(captured.editor.artwork().artwork.occurrences.len(), before_artwork.1.len());
+                    assert_eq!(captured.editor.artwork().artwork.objects.len(), before_artwork.2.len());
                     s.cancel_unfinished().unwrap();
                     assert!(!s.objects.placing());
                     assert_eq!(live_state(&s), before, "{draft:?}");
@@ -3186,5 +3195,166 @@ pub(crate) mod tests {
             assert!(s.engine.can_redo(), "{draft:?}: redo preserved");
         }
         assert_eq!(seen.len(), ActiveDraft::ALL.len());
+    }
+
+    #[test]
+    fn placed_picture_over_drying_wet_paint_copies_newer_wash_without_picture_and_keeps_history() {
+        use layer_core::{DefaultBrushPreset, default_brush, raster::*};
+        use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+
+        let to_surface = |s: &UiSession<Recorder>, p: layer_core::Point| crate::session::test_support::on_surface(s, p);
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().tiled_sources = true;
+        s.set_viewport([900., 600.], [900, 600]).unwrap();
+        s.engine.set_brush(default_brush(DefaultBrushPreset::WatercolorWash)).unwrap();
+        s.frame(0, 0).unwrap();
+
+        let paint_layer = s.engine.document().working.occurrence.unwrap();
+        let paint_target = s.engine.document().working.target.unwrap();
+        let initial_fp = s.engine.document().target_raster(paint_target).unwrap().content_fingerprint().unwrap();
+
+        for (seq, phase, pt) in [(1, PenPhase::Down, [120., 120.]), (2, PenPhase::Move, [200., 120.]), (3, PenPhase::Up, [200., 120.])] {
+            s.pen(PenEvent {
+                device_id: 1, sequence: seq, timestamp_ns: seq * 1_000_000, view_revision: s.state.camera.revision,
+                surface_position: to_surface(&s, layer_core::Point { x: pt[0], y: pt[1] }), pressure: 1., tilt_radians: [0.; 2],
+                twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+            });
+            s.frame((seq + 1) * 1_000_000, (seq + 1) * 1_000_000).unwrap();
+        }
+        s.frame(10_000_000, 10_000_000).unwrap();
+        assert!(s.engine.is_wet());
+        let wash_fp = s.engine.document().target_raster(paint_target).unwrap().content_fingerprint().unwrap();
+        assert_ne!(wash_fp, initial_fp);
+
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.engine.is_wet() && s.engine.undo_len() == 1 && s.engine.redo_len() == 1);
+        assert_eq!(s.engine.document().working.occurrence, Some(paint_layer));
+        let pre_place_layers = s.engine.document().scene().order().len();
+        let pre_place_cp = s.engine.checkpoint();
+        let pre_place_owner = s.engine.document().owner;
+
+        let img = (*layer_core::color::source::rgba8_source([64, 64], |_, _| [255, 0, 0, 255])).clone();
+        s.place_layer_sources(vec![("Placed".into(), img)], None, None).unwrap();
+        assert!(s.objects.placing());
+        assert!(s.require_raster_snapshot().is_err());
+        assert!(s.can_capture_session());
+
+        s.engine.backend_mut().hold_captures = true;
+        s.engine.backend_mut().wet.quiet.push((paint_target, 1));
+        s.frame(20_000_000, 20_000_000).unwrap();
+        let dried_rev = s.engine.document().target_raster(paint_target).unwrap().clone();
+        assert!(dried_rev.try_data().is_none());
+        let descriptor = RasterPlane::Color.descriptor(s.engine.document().composition().color);
+        let bytes = vec![200u8; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+        let mut data = RasterData::default();
+        data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(TileBlob::encode(descriptor, &bytes).unwrap()));
+        dried_rev.publish(Ok(data)).unwrap();
+        s.engine.backend_mut().hold_captures = false;
+        s.frame(30_000_000, 30_000_000).unwrap();
+        let dried_fp = s.engine.document().target_raster(paint_target).unwrap().content_fingerprint().unwrap();
+        assert_ne!(dried_fp, wash_fp);
+        assert_ne!(dried_fp, initial_fp);
+        assert!(s.objects.placing());
+        assert_eq!(s.engine.checkpoint(), pre_place_cp);
+        assert_eq!(s.engine.document().owner, pre_place_owner);
+
+        let saved = checkpoint(&s);
+        let mut reopened = restore(&saved, true);
+        let reopened_layer = reopened.engine.document().working.occurrence.unwrap();
+        let reopened_target = reopened.engine.document().working.target.unwrap();
+        assert_eq!(reopened.engine.document().artwork.objects.iter().count(), 0, "placed picture is absent");
+        assert_eq!(reopened.engine.document().scene().order().len(), pre_place_layers);
+        assert_eq!(reopened.engine.document().scene().occurrence(reopened_layer).unwrap().name.as_ref(), "Current ink");
+        assert_eq!(reopened.engine.document().target_raster(reopened_target).unwrap().content_fingerprint(), Some(dried_fp), "newer dried wash is in the copy");
+        assert_eq!((reopened.engine.undo_len(), reopened.engine.redo_len()), (1, 1));
+        assert_eq!(reopened.engine.checkpoint(), pre_place_cp);
+
+        invoke(&mut reopened, CommandId::Undo);
+        assert_eq!(reopened.engine.document().target_raster(reopened_target).unwrap().content_fingerprint(), Some(initial_fp), "Undo takes back the wash");
+        assert_eq!((reopened.engine.undo_len(), reopened.engine.redo_len()), (0, 2));
+        invoke(&mut reopened, CommandId::Redo);
+        assert_eq!(reopened.engine.document().target_raster(reopened_target).unwrap().content_fingerprint(), Some(dried_fp), "Redo restores the newer wash");
+        invoke(&mut reopened, CommandId::Redo);
+        assert_eq!(reopened.engine.document().scene().order().len(), pre_place_layers + 1, "pre-Place Redo step still replays cleanly");
+        assert_eq!(reopened.engine.document().artwork.objects.iter().count(), 0);
+    }
+
+    #[test]
+    fn place_copy_blocks_nested_drag_motion_refuses_save_export_close_and_keeps_owner_on_inverse_error() {
+        let mut s = session(Platform::Gtk);
+        s.engine.backend_mut().tiled_sources = true;
+        s.set_viewport([900., 600.], [900, 600]).unwrap();
+        s.frame(0, 0).unwrap();
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        layer(&mut s, LayerAction::New { group: false, clipped: false });
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.engine.can_undo() && s.engine.can_redo());
+        let owner_before = s.engine.document().owner;
+        let cp_before = s.engine.checkpoint();
+        let layers_before = s.engine.document().artwork.occurrences.len();
+
+        let img = (*layer_core::color::source::rgba8_source([64, 64], |_, _| [255, 255, 255, 255])).clone();
+        s.place_layer_sources(vec![("Photo".into(), img.clone())], None, None).unwrap();
+        assert!(s.objects.placing());
+        assert_eq!(s.engine.document().artwork.occurrences.len(), layers_before + 1);
+        assert!(s.can_capture_session());
+        assert!(s.waits_for_painter().is_some());
+        assert!(s.require_raster_snapshot().is_err());
+        assert!(s.request_save(false).is_err());
+        assert!(s.request_document_close().is_err());
+
+        let export_id = s.reserve_request_id().unwrap();
+        s.state.requests.push(crate::HostRequest {
+            id: export_id,
+            kind: crate::HostRequestKind::Document {
+                request: crate::DocumentRequest::Export {
+                    name: "out.png".into(),
+                    owner: owner_before,
+                    epoch: s.state.document_file.epoch,
+                    repeat: None,
+                    initial_format: None,
+                },
+            },
+        });
+        assert!(s.capture_project_export(export_id).is_err());
+        s.state.requests.retain(|r| r.id != export_id);
+
+        let copy = s.capture_session().unwrap();
+        assert_eq!(copy.editor.artwork().artwork.occurrences.len(), layers_before);
+        assert!(copy.editor.artwork().artwork.objects.is_empty());
+        assert_eq!(s.engine.document().owner, owner_before);
+        assert_eq!(s.engine.checkpoint(), cp_before);
+        assert!(s.objects.placing());
+
+        assert!(s.object_nudge("arrowright", true, true, Modifiers::default()).unwrap());
+        assert!(s.active_drafts().any(|d| d == ActiveDraft::Place));
+        assert!(s.active_drafts().any(|d| d == ActiveDraft::ObjectDrag));
+        assert!(!s.can_capture_session() && s.capture_session().is_err());
+        s.finish_object_gesture(false).unwrap();
+        assert!(s.can_capture_session());
+
+        let obj = *s.engine.document().selected_objects().iter().next().unwrap();
+        s.begin_object_motion(&[obj]).unwrap();
+        assert!(s.active_drafts().any(|d| d == ActiveDraft::ObjectMotion));
+        assert!(!s.can_capture_session() && s.capture_session().is_err());
+        s.cancel_object_motion().unwrap();
+        assert!(s.can_capture_session());
+
+        s.finish_object_placement(false).unwrap();
+        s.dispatch(UiAction::Layer { action: crate::LayerAction::New { group: true, clipped: false } }).unwrap();
+        let group = s.engine.document().working.occurrence.unwrap();
+        s.place_layer_sources(
+            vec![("Inside".into(), img)],
+            None,
+            Some(crate::ImageLayerDestination { target: group, position: crate::LayerDropPosition::Into }),
+        ).unwrap();
+        let delete_group = s.engine.document().delete_layers_edit(&[group]).unwrap();
+        s.engine.preview_edit(delete_group).unwrap();
+        assert!(s.capture_session().is_err());
+        assert!(s.finish_object_placement(false).is_err());
+        assert!(s.objects.placing(), "failed cancel rollback keeps placement ownership");
+        assert!(s.finish_object_placement(true).is_err());
+        assert!(s.objects.placing(), "failed apply rollback keeps placement ownership");
     }
 }

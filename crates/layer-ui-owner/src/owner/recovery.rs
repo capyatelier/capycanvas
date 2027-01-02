@@ -68,6 +68,7 @@ enum Job {
         live: Vec<SessionDrawing>,
         active: u64,
         clean_exit: bool,
+        closing: bool,
         captures: Vec<Capture>,
     },
     Protect { id: super::requests::RequestId, hold: SaveHold, target: layer_ui::DoubtTarget, file: layer_ui::DestinationFingerprint, capture: Box<Capture> },
@@ -87,7 +88,7 @@ pub(crate) enum Done {
     Step(RecoveryStep, Vec<String>),
     Restored { ticket: RestoreTicket, restored: RestoreOutcome, shows: bool },
     Copied { key: String, restore: Box<SessionRestore>, listed: Vec<String> },
-    Checkpointed { clean_exit: bool, result: Result<(), String> },
+    Checkpointed { closing: bool, result: Result<(), String> },
     Protected { id: super::requests::RequestId, result: Result<Option<SaveProof>, String> },
     Reopened(PendingOpen, Option<Reopened>, Option<String>),
     Finished(Result<(), String>),
@@ -275,8 +276,8 @@ async fn work(window: &mut dyn RecoverySession, job: Job) -> Done {
             }
             Ok(())
         }.await),
-        Job::Checkpoint { live, active, clean_exit, captures } => {
-            Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures).await }
+        Job::Checkpoint { live, active, clean_exit, closing, captures } => {
+            Done::Checkpointed { closing, result: window.checkpoint(live, active, clean_exit, captures).await }
         }
         Job::Protect { id, hold, target, file, capture } => {
             Done::Protected { id, result: window.protect(hold, target, file, *capture).await }
@@ -584,10 +585,10 @@ impl OwnerRuntime {
                 if let Some(recovery) = self.recovery.as_mut() { recovery.send(job); }
             }
             Done::Copied { .. } => {}
-            Done::Checkpointed { clean_exit, result } => {
-                if clean_exit {
+            Done::Checkpointed { closing, result } => {
+                if closing {
                     let copied = recovery.closing.take();
-                    let error = result.err();
+                    let error = result.err().or_else(|| recovery.last_error.take());
                     if self.close_state == WindowCloseState::Ends(Ending::Checkpoint) {
                         self.end_with_checkpoint(error, copied);
                     } else if let Some(error) = error {
@@ -837,6 +838,8 @@ impl OwnerRuntime {
                     }
                     Err(error) => record_error(recovery, error),
                 }
+            } else if clean_exit && due == Some(true) && session.recovery_document().busy {
+                record_error(recovery, "Drawing was busy".into());
             }
             live.push(drawing);
         }
@@ -937,7 +940,7 @@ impl OwnerRuntime {
         recovery.next_checkpoint = now_ns.saturating_add(interval_ns());
         match self.recovery_captures(false) {
             Ok((live, active, captures)) => if let Some(recovery) = self.recovery.as_mut() {
-                recovery.send(Job::Checkpoint { live, active, clean_exit: false, captures });
+                recovery.send(Job::Checkpoint { live, active, clean_exit: false, closing: false, captures });
             },
             Err(error) => eprintln!("capy-owner recovery: {error}"),
         }
@@ -1001,7 +1004,8 @@ impl OwnerRuntime {
         let (live, active, captures) = self.recovery_captures(true).map_err(Some)?;
         let copied = self.session_stamps();
         let Some(recovery) = self.recovery.as_mut() else { return Err(None); };
-        recovery.send(Job::Checkpoint { live, active, clean_exit: true, captures });
+        let clean_exit = recovery.last_error.is_none();
+        recovery.send(Job::Checkpoint { live, active, clean_exit, closing: true, captures });
         recovery.closing = Some(copied);
         Ok(())
     }

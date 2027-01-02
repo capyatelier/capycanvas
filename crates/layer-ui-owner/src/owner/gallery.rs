@@ -28924,7 +28924,11 @@ mod tests {
                             tap(&mut owner, ContactPhase::Move, [630.0, 420.0]);
                         }
                     }
-                    assert!(settle_until(&mut owner, |o| !o.session().can_capture_session()), "{state}");
+                    if state == "object_placing" {
+                        assert!(settle_until(&mut owner, |o| o.session().can_capture_session() && o.session().waits_for_painter().is_some()), "{state}");
+                    } else {
+                        assert!(settle_until(&mut owner, |o| !o.session().can_capture_session()), "{state}");
+                    }
                 }
                 "visibility_sweep" => {
                     let tok = layer_ui::occurrence_token(owner.session().engine().document().working.occurrence.unwrap());
@@ -32139,6 +32143,105 @@ mod tests {
         owner.send(OwnerMsg::SelectDrawingTab(other_tab.to_string()));
         assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == other_tab), "switching tab must not wait forever after displaced refresh fails");
         drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_place_gets_recovery_copy_while_close_and_save_ask_and_inverse_failure_keeps_previous_copy() {
+        let (dir, roots, mut owner) = launched("place-copy-and-failure");
+        let primary = dir.join("documents");
+        owner.publish_backing();
+        owner.worker.show_drawing();
+
+        let (other_tab, _) = create_changed_drawing(&mut owner, "Other");
+        let (art_tab, _) = create_changed_drawing(&mut owner, "Art");
+        let base = owner.session().engine().document().artwork.occurrences.len();
+        wait_recovery_current(&mut owner, &roots, 2);
+
+        let img = (*layer_core::color::source::rgba8_source([64, 64], |_, _| [200, 120, 80, 255])).clone();
+        owner.app_mut().rt.session.place_layer_sources(vec![("Photo".into(), img.clone())], None, None).unwrap();
+        assert!(owner.session().can_capture_session() && owner.session().waits_for_painter().is_some());
+        assert_eq!(owner.session().engine().document().artwork.occurrences.len(), base + 1);
+
+        owner.clock.advance_ms(layer_ui::session_recovery::CHECKPOINT_INTERVAL_MS);
+        wait_recovery_current(&mut owner, &roots, 2);
+        assert_eq!(owner.session().engine().document().artwork.occurrences.len(), base + 1);
+        assert!(owner.session().waits_for_painter().is_some());
+
+        owner.send(OwnerMsg::CloseDrawingTab(art_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.host_error().is_some()));
+        assert_eq!(owner.runtime().drawing_tabs.order(), &[other_tab, art_tab]);
+        owner.app_mut().rt.session.set_host_error(None);
+
+        owner.send(OwnerMsg::RequestClose);
+        assert!(settle_until(&mut owner, |o| o.host_error().is_some()));
+        assert_eq!(owner.runtime().close_state, WindowCloseState::Open);
+        assert_eq!(owner.runtime().drawing_tabs.order(), &[other_tab, art_tab]);
+        owner.app_mut().rt.session.set_host_error(None);
+
+        select_tab(&mut owner, other_tab);
+        assert!(owner.runtime().drawing_tabs.session_for(owner.session(), art_tab).unwrap().waits_for_painter().is_some());
+        open_unsaved(&mut owner);
+        run_saves(&mut owner, GalleryAction::SaveAll);
+        assert!(owner.notice().is_some(), "Save All refuses background drawing with open Place");
+        let parked_art = owner.runtime().drawing_tabs.session_for(owner.session(), art_tab).unwrap();
+        assert!(parked_art.waits_for_painter().is_some() && parked_art.save_status().unsaved());
+        assert!(!owner.session().save_status().unsaved());
+        owner.send(OwnerMsg::CloseDrawingTab(other_tab.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.order() == [art_tab]));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReturnToCanvas });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas && o.runtime().drawing_tabs.selected() == art_tab));
+        assert_eq!(owner.session().engine().document().artwork.occurrences.len(), base + 1);
+        assert!(owner.session().waits_for_painter().is_some());
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CancelTransform });
+        assert!(settle_until(&mut owner, |o| o.session().waits_for_painter().is_none() && o.session().engine().document().artwork.occurrences.len() == base));
+        wait_recovery_current(&mut owner, &roots, 1);
+
+        owner.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 });
+        for _ in 0..8 { owner.turn(); }
+        owner.hold_backing(true);
+        crate::owner::tests::pen_stroke(&mut owner, [200.0, 40.0, 800.0]);
+        assert!(settle_until(&mut owner, |o| o.session().engine().is_wet() && o.session().engine().has_arriving_rasters()));
+        let pending_wash = owner.session().engine().document().artwork.paint.iter()
+            .find_map(|(_, _, source)| source.raster.try_data().is_none().then(|| source.raster.clone())).unwrap();
+        owner.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: true, clipped: false } });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.occurrences.len() == base + 1));
+        let group = owner.session().engine().document().working.occurrence.unwrap();
+        owner.app_mut().rt.session.place_layer_sources(
+            vec![("Inside".into(), img)],
+            None,
+            Some(layer_ui::ImageLayerDestination { target: group, position: layer_ui::LayerDropPosition::Into }),
+        ).unwrap();
+        assert_eq!(owner.session().engine().document().artwork.occurrences.len(), base + 2);
+
+        pending_wash.publish(Err("GPU lost".into())).unwrap();
+        owner.app_mut().rt.session.recover_failed_edits(false, None).unwrap();
+        owner.hold_backing(false);
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().scene().occurrence(group).is_none() && o.session().can_capture_session()));
+        assert!(owner.session().waits_for_painter().is_some());
+        assert!(owner.session().capture_session().is_err(), "vanished parent group makes placement inverse fail");
+
+        owner.app_mut().rt.checkpoint_recovery();
+        assert!(settle_until(&mut owner, |o| o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())));
+        owner.send(OwnerMsg::SessionShutdown);
+        assert!(settle_until(&mut owner, closed));
+        drop(owner);
+
+        let manifest_path = std::fs::read_dir(roots.sessions().join("packed"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .expect("window manifest");
+        let manifest = layer_ui::SessionManifest::read(&manifest_path).unwrap().unwrap();
+        assert!(!manifest.clean_exit, "inverse failure during shutdown withholds clean exit");
+
+        let mut reopened = launch_with_recovery(&roots, &primary, false);
+        assert!(settle_until(&mut reopened, |o| settled(o) && o.runtime().recovery.as_ref().is_some_and(|r| !r.restoring)));
+        assert_eq!(reopened.session().engine().document().artwork.occurrences.len(), base, "previous intact copy survives inverse failure without placed picture");
+        assert!(reopened.session().engine().document().artwork.objects.is_empty());
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

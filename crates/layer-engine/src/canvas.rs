@@ -860,6 +860,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
+        self.capture_session_from(session_generation, self.editor.document())
+    }
+
+    pub fn capture_session_from(
+        &self,
+        session_generation: u64,
+        document: &Document,
+    ) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,queued_ink_changes:_,queued_timed_replays:_,pending_held_ink:_,ruler_overrides:_,pending_redirect:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,hover_epoch:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,retiring_publications:_,completed_before:_,
@@ -870,8 +878,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.session_capture_pending() {
             return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
         }
-        let artwork = editor.capture(session_generation, clocks.context(&editor.document().artwork, *animation_time, *animation_time))?;
-        Ok(editor.capture_session(artwork)?.with_clocks(clocks.clone()))
+        let artwork = editor.capture_from(session_generation, clocks.context(&document.artwork, *animation_time, *animation_time), document, editor.checkpoint())?;
+        Ok(editor.capture_session_from(document, artwork)?.with_clocks(clocks.clone()))
     }
 
     pub fn restore_editor(&mut self, editor: Editor) -> Result<(), DocumentError> {
