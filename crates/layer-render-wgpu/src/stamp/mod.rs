@@ -29,7 +29,7 @@ use binning::{
     RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
     RESOLVE_SHARP_GRAIN, RawStorageSlice, ResolveParams, SwatchReduceParams,
     TileJob, WetBatch, WetDepositUniform, WetPickupDab, WetPickupUniform, WetPlot, WetWalkDab, WetWalkUniform, as_bytes,
-    bin_dabs_shifted, bin_wet_dabs, classify_storage, classify_storage_for, contact_uniform,
+    bin_dabs_marked, bin_dabs_shifted, bin_wet_dabs, classify_storage, classify_storage_for, contact_uniform,
     dab_flow_cap, dab_is_fed, dab_pixel_bounds, dab_tilt_fade, encode_dab_rgb, first_fed_rgb,
     grain_lod, grain_mode_code, hairline, hairlines, max_storage, native_quant_params, needs_per_dab_blend,
     pack2x16unorm, pack_dab_grain_frame, paper_tooth_uniform, plan_batch_slices, resolve_batch_grain,
@@ -394,7 +394,7 @@ fn push_binned_bounded(
         out.push_back(SwatchWork::Accum(pass, BinnedBatch {
             dabs: binned.dabs[base as usize..end as usize].to_vec(),
             extras: binned.extras.clone(), radii: binned.radii.clone(), second_tail: binned.second_tail.clone(),
-            encoded: Vec::new(), sources: Vec::new(), touched_slots: touched, sub_tiles, ..binned
+            encoded: Vec::new(), sources: Vec::new(), touched_slots: touched, pigment_slots: Vec::new(), sub_tiles, ..binned
         }, part_pairs));
     }
 }
@@ -445,15 +445,23 @@ fn bin_dabs_bounded(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SecondPigmentContext { down_rgb: [f32; 3], space: layer_core::color::RgbSpace, blend_space: BlendSpace, mode: DabMode }
+impl SecondPigmentContext {
+    fn from_parent(style: &DabStyle, fallback_rgb: [f32; 3], space: layer_core::color::RgbSpace, is_mask: bool) -> Option<Self> {
+        second_field(style, is_mask).filter(|s| s.join.paints_outside_main())?;
+        Some(Self { down_rgb: stroke_fallback_rgb(style, space).unwrap_or(fallback_rgb), space, blend_space: style.blend_space, mode: style.mode })
+    }
+    fn differs(&self, dab: &Dab) -> bool { dab.live.has_colors && encode_dab_rgb([dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]], self.space, self.blend_space, self.mode) != self.down_rgb }
+}
+
 fn second_resolve_uniforms(
     style: &DabStyle,
     fallback_rgb: [f32; 3],
     space: layer_core::color::RgbSpace,
     second: Option<&layer_render::SecondBrushStyle>,
 ) -> ([f32; 4], [f32; 4]) {
-    let rgb = style.stroke_color.map_or(fallback_rgb, |rgb| {
-        encode_dab_rgb(rgb, space, style.blend_space, style.mode)
-    });
+    let rgb = stroke_fallback_rgb(style, space).unwrap_or(fallback_rgb);
     let color = [rgb[0], rgb[1], rgb[2], style.recursive_opacity.clamp(0.0, 1.0)];
     let params = second.map_or([0.0; 4], |sec| {
         [sec.strength.clamp(0.0, 1.0), f32::from_bits(sec.join as u32), 0.0, 0.0]
@@ -651,7 +659,7 @@ fn is_fast_resolve_style(
         }
 }
 
-fn preview_slot_count(dabs: &[Dab], style: &DabStyle, extent: [u32; 2], shift: u32) -> usize {
+fn preview_slot_coords(dabs: &[Dab], style: &DabStyle, extent: [u32; 2], shift: u32) -> BTreeSet<[u32; 2]> {
     let display_extent = [extent[0].div_ceil(1u32 << shift), extent[1].div_ceil(1u32 << shift)];
     let (sx_max, sy_max) = (display_extent[0].div_ceil(SLOT_SIDE), display_extent[1].div_ceil(SLOT_SIDE));
     let mut slots = BTreeSet::new();
@@ -667,8 +675,9 @@ fn preview_slot_count(dabs: &[Dab], style: &DabStyle, extent: [u32; 2], shift: u
             }
         }
     }
-    slots.len()
+    slots
 }
+fn preview_slot_count(dabs: &[Dab], style: &DabStyle, extent: [u32; 2], shift: u32) -> usize { preview_slot_coords(dabs, style, extent, shift).len() }
 
 #[allow(clippy::too_many_arguments)]
 fn choose_preview_display_shift_for(
@@ -1912,6 +1921,27 @@ fn reduced_slot_needed_as_seam(coord: [u32; 2], is_surviving: impl Fn([u32; 2]) 
         || nx.zip(ny).is_some_and(|(x, y)| is_surviving([x, y]))
 }
 
+#[derive(Clone, Default)]
+struct SecondPigment { committed: IdMap<[u32; 2], SlotRef>, preview: IdMap<[u32; 2], u32>, page_blocks: IdMap<[u32; 2], (u32, u32)> }
+impl SecondPigment { fn is_empty(&self) -> bool { self.committed.is_empty() && self.preview.is_empty() && self.page_blocks.is_empty() } }
+fn expand_second_pigment_missing(
+    sp: Option<&SecondPigment>, differing: impl IntoIterator<Item = [u32; 2]>, touched: impl IntoIterator<Item = [u32; 2]>, preview: bool,
+) -> Vec<[u32; 2]> {
+    let mut need: BTreeSet<[u32; 2]> = differing.into_iter().collect();
+    if let Some(sp) = sp {
+        if preview {
+            need.extend(touched.into_iter().filter(|c| sp.committed.contains_key(c) && !sp.preview.contains_key(c)));
+            for page in need.iter().map(|&c| slot_page(c)).collect::<BTreeSet<_>>() {
+                if !StrokeResources::page_has_slot(&sp.preview, page) {
+                    need.extend((0..16u32).map(|i| [page[0] * 4 + (i & 3), page[1] * 4 + (i >> 2)]).filter(|c| sp.committed.contains_key(c)));
+                }
+            }
+            need.retain(|c| !sp.preview.contains_key(c));
+        } else { need.retain(|c| !sp.committed.contains_key(c)); }
+    }
+    need.into_iter().collect()
+}
+
 struct StrokeResources {
     target: SourceTarget,
     stroke_id: StrokeId,
@@ -1956,6 +1986,7 @@ struct StrokeResources {
     page_pigments: IdMap<[u32; 2], [f32; 3]>,
     contact_tail: Option<Arc<contact::PooledContactTail>>,
     second_needs_finish: bool,
+    second_pigment: Option<SecondPigment>,
     finish_reserve: Option<residency::Reservation>,
 }
 
@@ -1994,6 +2025,7 @@ struct ActiveSnapshot {
     page_pigments_added: Vec<[u32; 2]>,
     contact_tail: Option<Arc<contact::PooledContactTail>>,
     second_needs_finish: bool,
+    second_pigment: Option<SecondPigment>,
 }
 
 enum FrameCheckpointState {
@@ -2199,6 +2231,7 @@ impl StrokeResources {
             page_pigments: IdMap::default(),
             contact_tail: None,
             second_needs_finish: false,
+            second_pigment: None,
             finish_reserve,
         }
     }
@@ -2249,12 +2282,14 @@ impl StrokeResources {
         self.committed_slots.is_empty()
             && self.committed_pages.is_empty()
             && field_slot_count(&self.fields) == 0
+            && self.second_pigment.as_ref().is_none_or(|p| p.committed.is_empty())
             && !self.wet_mix.as_ref().is_some_and(|w| !w.preview && w.initialized)
     }
 
     fn has_preview_state(&self) -> bool {
         !self.preview_slots.is_empty()
             || field_slot_count(&self.preview_fields) > 0
+            || self.second_pigment.as_ref().is_some_and(|p| !p.preview.is_empty())
             || !self.display_preview_slots.is_empty()
             || self.display_preview_shift > 0
             || !self.preview_pages.is_empty()
@@ -2567,6 +2602,7 @@ type FramePageDamage = (IdMap<[u32; 2], PixelRect>, std::cell::OnceCell<Vec<Pixe
 pub(crate) struct StampEngine {
     pools: [Option<BlockPool>; StorageMode::COUNT],
     preview_pools: [Option<SlotPool>; StorageMode::COUNT],
+    approved_preview: [usize; StorageMode::COUNT],
     preview_tier: Arc<residency::Tier>,
     dummy_copy_src: Option<wgpu::Buffer>,
     active: Option<StrokeResources>,
@@ -2674,6 +2710,7 @@ impl StampEngine {
         Self {
             pools: std::array::from_fn(|_| None),
             preview_pools: std::array::from_fn(|_| None),
+            approved_preview: [0; StorageMode::COUNT],
             preview_tier: residency::Tier::within(display_tier),
             dummy_copy_src: None,
             active: None,
@@ -2843,24 +2880,25 @@ impl StampEngine {
         self.reclaim_idle_preview_pools();
     }
 
-    fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, demand: &[(StorageMode, usize)]) -> bool {
-        let Some(total) = demand.iter().try_fold(0u64, |sum, &(mode, count)| {
-            let reclaimed = self.active.as_ref().filter(|a| {
-                a.last_preview_submission.as_ref().is_none_or(|sub| sub.submitted())
-            }).map_or(0, |a| {
-                usize::from(a.storage == mode) * (a.preview_slots.len() + a.display_preview_slots.len())
-                    + usize::from(mode == StorageMode::Scalar) * field_slot_count(&a.preview_fields)
-            });
+    fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, demand: &[(StorageMode, usize)], reclaim: bool) -> bool {
+        let mut by_mode = [0usize; StorageMode::COUNT];
+        for &(mode, count) in demand { by_mode[mode.index()] = by_mode[mode.index()].saturating_add(count); }
+        let Some(total) = StorageMode::ALL.into_iter().try_fold(0u64, |sum, mode| {
+            let count = by_mode[mode.index()];
+            if count == 0 { return Some(sum); }
+            if count as u32 > preview_max_slots(device, mode).max(1) { return None; }
+            let reclaimed = if reclaim {
+                self.active.as_ref().filter(|a| a.last_preview_submission.as_ref().is_none_or(|sub| sub.submitted())).map_or(0, |a| {
+                    usize::from(a.storage == mode) * (a.preview_slots.len() + a.display_preview_slots.len())
+                        + usize::from(mode == StorageMode::Scalar) * field_slot_count(&a.preview_fields)
+                        + usize::from(mode == StorageMode::ColorF32) * a.second_pigment.as_ref().map_or(0, |p| p.preview.len())
+                })
+            } else { 0 };
             let effective = count.saturating_sub(reclaimed);
-            if count == 0 || effective == 0 {
-                return Some(sum);
-            }
-            if count as u32 > preview_max_slots(device, mode).max(1) {
-                return None;
-            }
+            if effective == 0 { return Some(sum); }
             let bytes = match self.preview_pools[mode.index()].as_mut() {
                 Some(pool) => pool.can_allocate(effective).then(|| pool.growth_bytes(effective))?,
-                None => u64::from(preview_initial_cap(device, mode, count)) * mode.slot_bytes(),
+                None => u64::from(preview_initial_cap(device, mode, effective)) * mode.slot_bytes(),
             };
             Some(sum.saturating_add(bytes))
         }) else {
@@ -2872,6 +2910,8 @@ impl StampEngine {
         self.release_idle_preview_pools();
         self.preview_tier.headroom(residency::Class::Visible) >= total
     }
+
+    pub(crate) fn clear_approved_preview(&mut self) { self.approved_preview = [0; StorageMode::COUNT]; }
 
     fn try_alloc_preview_slots(
         &mut self,
@@ -2887,8 +2927,9 @@ impl StampEngine {
         if count as u32 > max_slots {
             return None;
         }
+        let plan = count.max(self.approved_preview[mode.index()]);
         if self.preview_pools[mode.index()].is_none() {
-            let initial_cap = preview_initial_cap(device, mode, count);
+            let initial_cap = preview_initial_cap(device, mode, plan);
             let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
             if self.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
                 self.release_idle_preview_pools();
@@ -2906,7 +2947,7 @@ impl StampEngine {
         }
         if !self.preview_pools[mode.index()]
             .as_mut()?
-            .can_allocate_within(count, &self.preview_tier)
+            .can_allocate_within(count, plan, &self.preview_tier)
         {
             for (idx, slot) in self.preview_pools.iter_mut().enumerate() {
                 if idx != mode.index() && slot.as_mut().is_some_and(SlotPool::is_idle) {
@@ -2915,15 +2956,14 @@ impl StampEngine {
             }
             if !self.preview_pools[mode.index()]
                 .as_mut()?
-                .can_allocate_within(count, &self.preview_tier)
+                .can_allocate_within(count, plan, &self.preview_tier)
             {
                 return None;
             }
         }
-        self.preview_pools[mode.index()]
-            .as_mut()?
-            .alloc_many(device, encoder, count)
-            .ok()
+        let slots = self.preview_pools[mode.index()].as_mut()?.alloc_many_planned(device, encoder, count, plan).ok()?;
+        self.approved_preview[mode.index()] = self.approved_preview[mode.index()].saturating_sub(count);
+        Some(slots)
     }
 
     fn dummy_copy_src_buf(&mut self, device: &PipelineDevice) -> wgpu::Buffer {
@@ -3009,6 +3049,7 @@ impl StampEngine {
         }
         active.contact_tail = snap.contact_tail;
         active.second_needs_finish = snap.second_needs_finish;
+        active.second_pigment = snap.second_pigment;
     }
 
     fn record_frame_checkpoint(&mut self, submission: submission::Submission, replacing: bool) {
@@ -3073,6 +3114,7 @@ impl StampEngine {
                 page_pigments_added: Vec::new(),
                 contact_tail: active.contact_tail.clone(),
                 second_needs_finish: active.second_needs_finish,
+                second_pigment: active.second_pigment.clone(),
             }))
         } else {
             FrameCheckpointState::Empty
@@ -3120,6 +3162,7 @@ impl StampEngine {
             .iter()
             .flat_map(|f| f.values().copied())
             .collect();
+        let pigment_slots: Vec<u32> = old.second_pigment.as_ref().map(|p| p.preview.values().copied().collect()).unwrap_or_default();
         let preview_slots: Vec<u32> = old.preview_slots.values().copied().collect();
         let display_slots: Vec<u32> = old.display_preview_slots.values().copied().collect();
         let storage = old.storage;
@@ -3127,6 +3170,9 @@ impl StampEngine {
             && let Some(pool) = self.preview_pools[StorageMode::Scalar.index()].as_mut()
         {
             pool.retire_reusable(frame.clone(), prev_sub.clone(), field_slots);
+        }
+        if !pigment_slots.is_empty() && let Some(pool) = self.preview_pools[StorageMode::ColorF32.index()].as_mut() {
+            pool.retire_reusable(frame.clone(), prev_sub.clone(), pigment_slots);
         }
         if let Some(pool) = self.preview_pools[storage.index()].as_mut() {
             if !preview_slots.is_empty() {
@@ -3150,6 +3196,7 @@ impl StampEngine {
             self.resolve_staging.bindings.clear();
         }
         if let Some(cp) = self.frame_checkpoint.take() {
+            if cp.submission.discarded() || cp.submission.submitted() { self.clear_approved_preview(); }
             if cp.submission.discarded() {
                 self.contact_tip_scratch.set_reserved(false);
                 match cp.state {
@@ -3445,6 +3492,7 @@ impl StampEngine {
             if !active.preview_slots.is_empty()
                 || !active.display_preview_slots.is_empty()
                 || field_slot_count(&active.preview_fields) > 0
+                || active.second_pigment.as_ref().is_some_and(|p| !p.preview.is_empty())
             {
                 active.last_preview_submission = Some(submission.clone());
             }
@@ -3854,7 +3902,9 @@ impl StampEngine {
                     let storage = if has_primary { target_storage } else { prev_storage.unwrap_or(slice.storage) };
                     let reduced = if !live_edit || (live_prefix.is_some() && slice.storage == StorageMode::Scalar) { reduced_style } else { None };
                     let stroke_end = batch.stroke_end && slice_idx + 1 == slices.1;
-                    visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced, stroke_end });
+                    let constant_rgb = if continues && !empty_stroke { sim.as_ref().unwrap().3 }
+                        else { live_rgb.or(slice.first_rgb).or_else(|| stroke_fallback_rgb(&batch.style, space)).unwrap_or([0.0; 3]) };
+                    visit(&BatchClass { batch, is_mask, dabs: range, extent, continues, empty_stroke, prev_storage, storage, constant_rgb, mixed, resident_modes, has_primary, promote, wet_mix, edged, second, reduced, stroke_end });
                     if let Some(rgb) = has_primary.then_some(live_rgb.or(slice.first_rgb)).flatten() {
                         if !continues {
                             let mut modes = [false; StorageMode::COUNT];
@@ -3866,7 +3916,7 @@ impl StampEngine {
                             st.4 = true;
                         }
                     } else if !continues && second.is_some() && range.iter().any(|d| d.is_second_tip()) {
-                        sim = Some((batch.target, batch.stroke_id, slice.storage, [0.0; 3], false, false, [false; StorageMode::COUNT]));
+                        sim = Some((batch.target, batch.stroke_id, slice.storage, constant_rgb, false, false, [false; StorageMode::COUNT]));
                     }
                     if stroke_end { sim = None; }
                 }
@@ -4103,10 +4153,17 @@ impl StampEngine {
             slots_by_mode[saved.mode.index()].extend(saved.seams.drain().map(|(_, s)| s));
         }
         slots_by_mode[StorageMode::Scalar.index()].extend(drain_field_slots(&mut stroke.fields));
+        let (mut sp_reserves, mut prev_pigment) = (Vec::new(), Vec::new());
+        if let Some(mut sp) = stroke.second_pigment.take() {
+            slots_by_mode[StorageMode::ColorF32.index()].extend(sp.committed.drain().map(|(_, s)| s));
+            sp_reserves.extend(sp.page_blocks.drain().map(|(_, br)| br));
+            prev_pigment.extend(sp.preview.drain().map(|(_, s)| s));
+        }
         let mut released = false;
         for mode in StorageMode::ALL {
             let i = mode.index();
-            let reserves: Vec<(u32, u32)> = stroke.page_blocks[i].drain().map(|(_, br)| br).collect();
+            let mut reserves: Vec<(u32, u32)> = stroke.page_blocks[i].drain().map(|(_, br)| br).collect();
+            if mode == StorageMode::ColorF32 { reserves.append(&mut sp_reserves); }
             if (!slots_by_mode[i].is_empty() || !reserves.is_empty())
                 && let Some(pool) = self.pools[i].as_mut()
             {
@@ -4122,6 +4179,9 @@ impl StampEngine {
                 && let Some(pool) = self.preview_pools[StorageMode::Scalar.index()].as_mut()
             {
                 pool.retire(prev_sub.clone(), prev_fields);
+            }
+            if !prev_pigment.is_empty() && let Some(pool) = self.preview_pools[StorageMode::ColorF32.index()].as_mut() {
+                pool.retire(prev_sub.clone(), prev_pigment);
             }
             if let Some(pool) = self.preview_pools[stroke.storage.index()].as_mut() {
                 pool.retire(prev_sub.clone(), stroke.preview_slots.drain().map(|(_, s)| s).collect());
@@ -4147,6 +4207,7 @@ impl StampEngine {
     }
 
     pub fn clear_preview(&mut self) {
+        self.clear_approved_preview();
         let pending_frame = self
             .frame_checkpoint
             .as_ref()
@@ -4178,6 +4239,8 @@ impl StampEngine {
         let slots: Vec<u32> = active.preview_slots.drain().map(|(_, s)| s).collect();
         let disp_slots: Vec<u32> = active.display_preview_slots.drain().map(|(_, s)| s).collect();
         let field_slots = drain_field_slots(&mut active.preview_fields);
+        let pigment_slots: Vec<u32> = active.second_pigment.as_mut().map(|p| p.preview.drain().map(|(_, s)| s).collect()).unwrap_or_default();
+        if active.second_pigment.as_ref().is_some_and(SecondPigment::is_empty) { active.second_pigment = None; }
         active.display_preview_shift = 0;
         let sub = active.last_preview_submission.take();
         let retire = |pool: &mut SlotPool, list: Vec<u32>| {
@@ -4193,6 +4256,7 @@ impl StampEngine {
         {
             retire(pool, field_slots);
         }
+        if !pigment_slots.is_empty() && let Some(pool) = self.preview_pools[StorageMode::ColorF32.index()].as_mut() { retire(pool, pigment_slots); }
         if let Some(pool) = self.preview_pools[active.storage.index()].as_mut() {
             if !slots.is_empty() {
                 retire(pool, slots);
@@ -4695,7 +4759,7 @@ impl StampEngine {
 struct BatchClass<'a> {
     batch: &'a DabBatch, is_mask: bool, dabs: &'a [Dab], extent: [u32; 2],
     continues: bool, empty_stroke: bool, prev_storage: Option<StorageMode>, storage: StorageMode,
-    mixed: bool, resident_modes: [bool; StorageMode::COUNT],
+    constant_rgb: [f32; 3], mixed: bool, resident_modes: [bool; StorageMode::COUNT],
     has_primary: bool, promote: bool, wet_mix: bool, edged: bool,
     second: Option<&'a layer_render::SecondBrushStyle>, reduced: Option<StorageMode>, stroke_end: bool,
 }
@@ -5481,17 +5545,18 @@ impl WgpuRasterizer {
         }
     }
 
-    fn alloc_stamp_slots(
-        &mut self, encoder: &mut submission::CommandEncoder,
-        mode: StorageMode, coords: &[[u32; 2]], page_reserve: u32,
-    ) -> Result<Vec<SlotRef>, GpuRasterError> {
+    fn alloc_stamp_slots(&mut self, encoder: &mut submission::CommandEncoder, mode: StorageMode, coords: &[[u32; 2]], page_reserve: u32) -> Result<Vec<SlotRef>, GpuRasterError> {
+        self.alloc_stamp_slots_in(encoder, mode, coords, page_reserve, false)
+    }
+    fn alloc_stamp_slots_in(&mut self, encoder: &mut submission::CommandEncoder, mode: StorageMode, coords: &[[u32; 2]], page_reserve: u32, second_pigment: bool) -> Result<Vec<SlotRef>, GpuRasterError> {
         if coords.is_empty() { return Ok(Vec::new()); }
         let mut pool = self.stamp.pools[mode.index()].take().unwrap_or_else(|| BlockPool::new(&self.device, &self.raster_tiers.paint, mode));
-        let mut page_blocks = std::mem::take(&mut self.stamp.active.as_mut().expect("active stamp").page_blocks[mode.index()]);
-        let res = pool.alloc(&self.device, encoder, coords, page_reserve, &mut page_blocks, || {
-            self.stamp.release_idle_preview_pools();
-        });
-        self.stamp.active.as_mut().expect("active stamp").page_blocks[mode.index()] = page_blocks;
+        let active = self.stamp.active.as_mut().expect("active stamp");
+        let mut page_blocks = std::mem::take(if second_pigment { &mut active.second_pigment.get_or_insert_with(SecondPigment::default).page_blocks } else { &mut active.page_blocks[mode.index()] });
+        let res = pool.alloc(&self.device, encoder, coords, page_reserve, &mut page_blocks, || { self.stamp.release_idle_preview_pools(); });
+        let active = self.stamp.active.as_mut().expect("active stamp");
+        if second_pigment { let sp = active.second_pigment.get_or_insert_with(SecondPigment::default); sp.page_blocks = page_blocks; if sp.is_empty() { active.second_pigment = None; } }
+        else { active.page_blocks[mode.index()] = page_blocks; }
         self.stamp.pools[mode.index()] = Some(pool);
         res
     }
@@ -6463,12 +6528,51 @@ impl WgpuRasterizer {
         Ok(damage)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_second_slots(
+        style: &DabStyle, second: &layer_render::SecondBrushStyle, raw_slice: &[Dab], extent: [u32; 2],
+        fallback_rgb: [f32; 3], space: layer_core::color::RgbSpace, is_mask: bool, active: Option<&StrokeResources>,
+    ) -> (usize, usize) {
+        let (second_style, pigment_ctx) = (second_accum_style(style, second), SecondPigmentContext::from_parent(style, fallback_rgb, space, is_mask));
+        let (sx_max, sy_max, mut second_slots, mut differing) = (extent[0].div_ceil(SLOT_SIDE), extent[1].div_ceil(SLOT_SIDE), BTreeSet::new(), BTreeSet::new());
+        for hit in raw_slice.iter().filter(|d| d.is_second_tip()) {
+            let dab = hairline(second_hit_dab(hit), &second_style, 0);
+            if !dab_is_fed(second_style.rendering.accumulation, &dab) { continue; }
+            if let Some((x0, y0, x1, y1)) = layer_render::stamp_dab_pixel_bounds_for_style(&dab, &second_style, extent, 0) {
+                let diff = pigment_ctx.is_some_and(|ctx| ctx.differs(&dab));
+                for sy in y0 / SLOT_SIDE..y1.div_ceil(SLOT_SIDE).min(sy_max) {
+                    for sx in x0 / SLOT_SIDE..x1.div_ceil(SLOT_SIDE).min(sx_max) { second_slots.insert([sx, sy]); if diff { differing.insert([sx, sy]); } }
+                }
+            }
+        }
+        let fin = usize::from(second_may_need_finish(&second_style));
+        let scalar = active.map_or_else(|| second_slots.len() * (1 + fin), |a| second_slots.iter().filter(|c| !a.preview_fields[SECOND_HITS].contains_key(*c)).count() + fin * second_slots.iter().filter(|c| !a.preview_fields[SECOND_FINISHED].contains_key(*c)).count());
+        let pigment = pigment_ctx.map_or(0, |_| expand_second_pigment_missing(active.and_then(|a| a.second_pigment.as_ref()), differing, second_slots, true).len());
+        (scalar, pigment)
+    }
+    fn preflight_preview_room(&mut self, demand: &[(StorageMode, usize)], existing: &[usize; StorageMode::COUNT], packed_primary_only: bool, dab_count: usize, reclaim: bool) -> StampPreviewPreflight {
+        let mut missing = [0usize; StorageMode::COUNT];
+        for &(mode, count) in demand { missing[mode.index()] = missing[mode.index()].saturating_add(count); }
+        let f32_i = StorageMode::ColorF32.index();
+        if StorageMode::ALL.into_iter().any(|m| { let t = existing[m.index()].saturating_add(missing[m.index()]); t > 0 && t as u32 > preview_max_slots(&self.device, m).max(1) })
+            || (missing[f32_i] > 0 && !preview_request_fits(StorageMode::ColorF32, existing[f32_i].saturating_add(missing[f32_i]), packed_primary_only, dab_count))
+        { return StampPreviewPreflight::Refused; }
+        if self.stamp.can_alloc_preview_modes(&self.device, demand, reclaim) { self.stamp.approved_preview = missing; return StampPreviewPreflight::Ready; }
+        let needed_bytes = StorageMode::ALL.into_iter().fold(0u64, |sum, mode| {
+            let count = missing[mode.index()];
+            if count == 0 { return sum; }
+            sum.saturating_add(match self.stamp.preview_pools[mode.index()].as_mut() { Some(pool) if !reclaim => pool.growth_bytes(count), _ => u64::from(preview_initial_cap(&self.device, mode, count)) * mode.slot_bytes() })
+        });
+        if self.stamp.preview_tier.headroom(residency::Class::Visible) < needed_bytes { StampPreviewPreflight::Refused } else { StampPreviewPreflight::Deferred }
+    }
+
     pub(crate) fn preflight_stamp_preview(
         &mut self,
         batch: &layer_render::DabBatch,
         dabs: &[Dab],
         view: layer_render::ViewState,
     ) -> StampPreviewPreflight {
+        self.stamp.clear_approved_preview();
         if self.stamp.merging.is_some() {
             return StampPreviewPreflight::Deferred;
         }
@@ -6476,25 +6580,35 @@ impl WgpuRasterizer {
             let Some(active) = self.stamp.active.as_ref().filter(|a| a.target == batch.target && a.stroke_id == batch.stroke_id) else {
                 return StampPreviewPreflight::Deferred;
             };
-            let (extent, is_mask) = (self.target_extent(batch.target), matches!(batch.target, SourceTarget::Coverage(_)));
+            let (extent, is_mask, space) = (self.target_extent(batch.target), matches!(batch.target, SourceTarget::Coverage(_)), self.device.working_space());
             let raw_slice = if self.live_edit_frame.is_some() { dabs } else {
                 let start = batch.first_dab as usize;
                 let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else { return StampPreviewPreflight::Refused; };
                 slice
             };
-            let (target_storage, promote) = if active.committed_slots.is_empty() { (active.storage, false) } else {
-                let active_dabs = binning::filter_active_dabs(&batch.style, raw_slice, extent);
-                if active_dabs.is_empty() { (active.storage, false) } else {
-                    let (mode, prom) = self.stamp.required_storage(batch.target, batch.stroke_id, &batch.style, &active_dabs, is_mask, self.device.working_space(), self.document_color.depth);
-                    if active.storage.is_reduced() && mode == StorageMode::Scalar { (active.storage, false) } else { (mode, prom) }
-                }
+            let active_dabs = binning::filter_active_dabs(&batch.style, raw_slice, extent);
+            let (target_storage, promote) = if active.committed_slots.is_empty() || active_dabs.is_empty() { (active.storage, false) } else {
+                let (mode, prom) = self.stamp.required_storage(batch.target, batch.stroke_id, &batch.style, &active_dabs, is_mask, space, self.document_color.depth);
+                if active.storage.is_reduced() && mode == StorageMode::Scalar { (active.storage, false) } else { (mode, prom) }
             };
             let aux_blocked = !batch.style.stamp_wet_mix() && !batch.stroke_id.is_transient()
                 && target_storage != StorageMode::Scalar
                 && (wet_edge(&batch.style, is_mask) || second_field(&batch.style, is_mask).is_some());
-            return if promote || aux_blocked || active.preview_dabs_require_promotion(&batch.style, raw_slice, extent, target_storage) {
-                StampPreviewPreflight::Refused
-            } else { StampPreviewPreflight::Ready };
+            if promote || aux_blocked || active.preview_dabs_require_promotion(&batch.style, raw_slice, extent, target_storage) { return StampPreviewPreflight::Refused; }
+            let p_coords = preview_slot_coords(&active_dabs, &batch.style, extent, active.display_preview_shift);
+            let p_map = if active.display_preview_shift > 0 { &active.display_preview_slots } else { &active.preview_slots };
+            let p_missing = p_coords.iter().filter(|c| !p_map.contains_key(*c)).count();
+            let e_missing = if wet_edge(&batch.style, is_mask) {
+                (if active.display_preview_shift > 0 { preview_slot_coords(&active_dabs, &batch.style, extent, 0) } else { p_coords.clone() }).iter().filter(|c| !active.preview_fields[EDGE_DEPTH].contains_key(*c)).count()
+            } else { 0 };
+            let w_missing = usize::from(batch.style.stamp_wet_mix() && !is_mask) * p_coords.iter().filter(|c| !active.preview_fields[WET_AMOUNT].contains_key(*c)).count();
+            let (s_missing, pig_missing) = second_field(&batch.style, is_mask).map_or((0, 0), |sec| Self::preflight_second_slots(&active.style, sec, raw_slice, extent, active.constant_rgb, space, is_mask, Some(active)));
+            let (mut existing, ex_pig) = ([0usize; StorageMode::COUNT], active.second_pigment.as_ref().map_or(0, |p| p.preview.len()));
+            existing[active.storage.index()] += active.preview_slots.len() + active.display_preview_slots.len();
+            existing[StorageMode::Scalar.index()] += field_slot_count(&active.preview_fields);
+            existing[StorageMode::ColorF32.index()] += ex_pig;
+            let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
+            return self.preflight_preview_room(&[(target_storage, p_missing), (StorageMode::Scalar, e_missing + w_missing + s_missing), (StorageMode::ColorF32, pig_missing)], &existing, packed && ex_pig + pig_missing == 0, raw_slice.len(), false);
         }
         if !self.frame_pace.allow_stamp_preview() {
             return StampPreviewPreflight::Deferred;
@@ -6590,7 +6704,7 @@ impl WgpuRasterizer {
         if !wet_mix && !transient && planned_storage != StorageMode::Scalar && (edged || second.is_some()) {
             return StampPreviewPreflight::Refused;
         }
-        let second_needed = if let Some(second) = second {
+        let (second_needed, pigment_needed) = if let Some(second) = second {
             let second_style = second_accum_style(&batch.style, second);
             let route = style_resolve_route(&batch.style, is_mask);
             let second_paper = second_style.grain_eligibility().paper_tooth;
@@ -6609,29 +6723,8 @@ impl WgpuRasterizer {
             {
                 return StampPreviewPreflight::Deferred;
             }
-            let sx_max_full = extent[0].div_ceil(SLOT_SIDE);
-            let sy_max_full = extent[1].div_ceil(SLOT_SIDE);
-            let mut second_slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
-            for hit in raw_slice.iter().filter(|d| d.is_second_tip()) {
-                let dab = hairline(second_hit_dab(hit), &second_style, 0);
-                if let Some((min_x, min_y, max_x, max_y)) =
-                    layer_render::stamp_dab_pixel_bounds_for_style(&dab, &second_style, extent, 0)
-                {
-                    let sx0 = min_x / SLOT_SIDE;
-                    let sy0 = min_y / SLOT_SIDE;
-                    let sx1 = max_x.div_ceil(SLOT_SIDE).min(sx_max_full);
-                    let sy1 = max_y.div_ceil(SLOT_SIDE).min(sy_max_full);
-                    for sy in sy0..sy1 {
-                        for sx in sx0..sx1 {
-                            second_slots.insert([sx, sy]);
-                        }
-                    }
-                }
-            }
-            second_slots.len() * (1 + usize::from(needs_finish))
-        } else {
-            0
-        };
+            Self::preflight_second_slots(&batch.style, second, raw_slice, extent, constant_rgb, space, is_mask, None)
+        } else { (0, 0) };
         let display_shift = choose_preview_display_shift_for(
             view,
             &batch.style,
@@ -6650,24 +6743,8 @@ impl WgpuRasterizer {
         let slot_count = preview_slot_count(&active_dabs, &batch.style, extent, display_shift);
         let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
         let fields = slot_count * (usize::from(wet_mix) + usize::from(edged)) + second_needed;
-        let apart = wet_mix || planned_storage != StorageMode::Scalar;
-        let demand = if apart { [(planned_storage, slot_count), (StorageMode::Scalar, fields)] } else { [(planned_storage, slot_count + fields), (StorageMode::Scalar, 0)] };
-        if demand.iter().any(|&(mode, count)| count as u32 > preview_max_slots(&self.device, mode).max(1))
-            || !preview_request_fits(planned_storage, demand[0].1, packed, raw_slice.len())
-        {
-            return StampPreviewPreflight::Refused;
-        }
-        if self.stamp.can_alloc_preview_modes(&self.device, &demand) {
-            return StampPreviewPreflight::Ready;
-        }
-        let needed_bytes = demand.iter().filter(|(_, count)| *count > 0).fold(0u64, |sum, &(mode, count)| {
-            sum.saturating_add(u64::from(preview_initial_cap(&self.device, mode, count)) * mode.slot_bytes())
-        });
-        if self.stamp.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
-            StampPreviewPreflight::Refused
-        } else {
-            StampPreviewPreflight::Deferred
-        }
+        let demand = [(planned_storage, slot_count), (StorageMode::Scalar, fields), (StorageMode::ColorF32, pigment_needed)];
+        self.preflight_preview_room(&demand, &[0; StorageMode::COUNT], packed && pigment_needed == 0, raw_slice.len(), true)
     }
 
     pub(crate) fn stamp_dest_bytes(&self, is_mask: bool) -> u64 {
@@ -7116,7 +7193,8 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn plan_stamp_extra_bytes(&mut self, packet: layer_render::FramePacket<'_>) -> u64 {
-        let (mut need_slots, mut max_reserve) = (0u32, 0u32);
+        let (space, reset) = (self.device.working_space(), packet.reset_layers || packet.document_extent != self.document_extent);
+        let (mut need_slots, mut max_reserve, mut has_child_pigment) = (0u32, 0u32, false);
         for b in packet.dab_batches {
             if b.kind != DabBatchKind::Persistent || !crate::is_stamp_batch(b) || b.dab_count == 0 { continue; }
             let is_mask = b.target.is_coverage();
@@ -7124,16 +7202,21 @@ impl WgpuRasterizer {
             let (extent, pad) = (packet.scene.target_extent(b.target), layer_render::stamp_conservative_reduced_pad(&b.style, is_mask));
             let reserve = scalar_page_reserve(&b.style, is_mask, StorageMode::Scalar);
             max_reserve = max_reserve.max(reserve);
-            let second = b.style.second_brush.is_some().then(|| second_field(&b.style, is_mask).map(|s| second_accum_style(&b.style, s))).flatten();
+            let second = b.style.second_brush.is_some().then(|| second_field(&b.style, is_mask).map(|s| (s.join.paints_outside_main(), second_accum_style(&b.style, s)))).flatten();
             let (rule, mut pages, mut ux0, mut uy0, mut ux1, mut uy1) = (b.style.rendering.accumulation, 0u32, u32::MAX, u32::MAX, 0u32, 0u32);
             for &dab in range {
-                let (d, s, p) = if !dab.is_second_tip() {
+                let (d, s, p, child_color) = if !dab.is_second_tip() {
                     if !dab_is_fed(rule, &dab) { continue; }
-                    (dab, &b.style, pad)
-                } else if let Some(ss) = second.as_ref() { (second_hit_dab(&dab), ss, 0) } else { continue; };
+                    (dab, &b.style, pad, false)
+                } else if let Some((normal, ss)) = second.as_ref() {
+                    let hit = second_hit_dab(&dab);
+                    if !dab_is_fed(ss.rendering.accumulation, &hit) { continue; }
+                    (hit, ss, 0, *normal && hit.live.has_colors)
+                } else { continue; };
                 if let Some((x0, y0, x1, y1)) = layer_render::stamp_dab_full_pixel_bounds(&hairline(d, s, 0), s, extent, 0) {
                     let (x0, y0, x1, y1) = (x0.saturating_sub(p), y0.saturating_sub(p), x1.saturating_add(p).min(extent[0]), y1.saturating_add(p).min(extent[1]));
                     if x0 < x1 && y0 < y1 {
+                        has_child_pigment |= child_color;
                         pages = pages.saturating_add((x1.div_ceil(PAGE_SIZE) - x0 / PAGE_SIZE).saturating_mul(y1.div_ceil(PAGE_SIZE) - y0 / PAGE_SIZE));
                         ux0 = ux0.min(x0); uy0 = uy0.min(y0); ux1 = ux1.max(x1); uy1 = uy1.max(y1);
                     }
@@ -7159,7 +7242,7 @@ impl WgpuRasterizer {
             });
         let bound = need_slots.saturating_add(active_pages.saturating_mul(max_reserve));
         let cold_max = SlotPool::max_slots_for(&self.device, StorageMode::ColorF32);
-        if !mixed_active && StorageMode::STAMP_MODES.iter().all(|&m| {
+        if !mixed_active && !has_child_pigment && StorageMode::STAMP_MODES.iter().all(|&m| {
             self.stamp.pools[m.index()].as_ref().map_or(bound <= cold_max, |pool| {
                 pool.first_reserved().saturating_add(bound) <= pool.block_max_slots()
             })
@@ -7167,15 +7250,14 @@ impl WgpuRasterizer {
             return 0;
         }
         self.stamp.reconcile_pools();
-        let reset = packet.reset_layers || packet.document_extent != self.document_extent;
         let max_slots = StorageMode::ALL.map(|m| self.stamp.pools[m.index()].as_ref().map_or_else(|| SlotPool::max_slots_for(&self.device, m), BlockPool::block_max_slots));
         let mut rooms: [Vec<u32>; StorageMode::COUNT] = StorageMode::ALL.map(|m| self.stamp.pools[m.index()].as_mut().map_or_else(|| vec![max_slots[m.index()]], BlockPool::extra_rooms));
         let active = self.stamp.active.as_ref().filter(|a| !reset && !packet.restore_rasters.iter().any(|(t, _)| *t == a.target));
-        struct StrokePages { target: SourceTarget, stroke_id: StrokeId, extent: [u32; 2], reduced: Option<StorageMode>, modes: [Option<(PageBits, u32, u32)>; StorageMode::COUNT] }
+        struct StrokePages { target: SourceTarget, stroke_id: StrokeId, extent: [u32; 2], reduced: Option<StorageMode>, modes: [Option<(PageBits, u32, u32)>; StorageMode::COUNT], second_pigment: Option<(PageBits, u32)> }
         let (mut cur, mut total) = (None::<StrokePages>, 0u64);
         let flush = |cur: &mut Option<StrokePages>, rooms: &mut [Vec<u32>; StorageMode::COUNT], total: &mut u64| {
             let Some(st) = cur.take() else { return; };
-            for (i, slot) in st.modes.into_iter().enumerate() {
+            for (i, slot) in st.modes.into_iter().enumerate().chain(st.second_pigment.map(|(pb, init)| (StorageMode::ColorF32.index(), Some((pb, init, 16))))) {
                 let Some((pb, init, res)) = slot else { continue; };
                 let mut pages = pb.count().saturating_sub(init);
                 if pages == 0 { continue; }
@@ -7209,16 +7291,24 @@ impl WgpuRasterizer {
             });
             entry.2 = entry.2.max(res);
         };
+        let ensure_pigment = |st: &mut StrokePages| {
+            st.second_pigment.get_or_insert_with(|| {
+                let mut pb = PageBits::new(st.extent);
+                if let Some(sp) = active.filter(|a| a.target == st.target && a.stroke_id == st.stroke_id).and_then(|a| a.second_pigment.as_ref()) { for &p in sp.page_blocks.keys() { pb.mark_page(p); } }
+                let init = pb.count();
+                (pb, init)
+            });
+        };
         let live_edit = self.live_edit_frame.is_some();
         let live_unclipped = self.live_edit_frame.is_none_or(|f| f.sub_range.is_none());
-        self.stamp.walk_packet_batches(&packet, reset, self.device.working_space(), self.document_color.depth, live_edit, None, |c| {
+        self.stamp.walk_packet_batches(&packet, reset, space, self.document_color.depth, live_edit, None, |c| {
             if !c.continues { flush(&mut cur, &mut rooms, &mut total); }
             if c.dabs.is_empty() { if c.stroke_end { flush(&mut cur, &mut rooms, &mut total); } return; }
             let empty_active = c.empty_stroke || active.is_some_and(|a| a.target == c.batch.target && a.stroke_id == c.batch.stroke_id && a.committed_slots.is_empty());
             let st = cur.get_or_insert_with(|| StrokePages {
                 target: c.batch.target, stroke_id: c.batch.stroke_id, extent: c.extent,
                 reduced: if c.continues && !empty_active { c.prev_storage.filter(|m| m.is_reduced()) } else if !live_edit || live_unclipped { c.reduced } else { None },
-                modes: std::array::from_fn(|_| None),
+                modes: std::array::from_fn(|_| None), second_pigment: None,
             });
             let (pm, s_idx) = (c.storage, StorageMode::Scalar.index());
             let (p_res, s_res) = (mode_page_reserve(&c.batch.style, c.is_mask, pm, pm), scalar_page_reserve(&c.batch.style, c.is_mask, pm));
@@ -7252,6 +7342,7 @@ impl WgpuRasterizer {
             let aux_scalar = c.wet_mix || (c.edged && pm != StorageMode::Scalar);
             if c.has_primary && aux_scalar { ensure(st, StorageMode::Scalar, s_res); }
             let second_style = c.second.map(|sec| second_accum_style(&c.batch.style, sec));
+            let pigment_ctx = SecondPigmentContext::from_parent(&c.batch.style, c.constant_rgb, space, c.is_mask);
             let (rule, pad) = (c.batch.style.rendering.accumulation, layer_render::stamp_conservative_reduced_pad(&c.batch.style, c.is_mask));
             for &dab in c.dabs {
                 if !dab.is_second_tip() {
@@ -7260,8 +7351,11 @@ impl WgpuRasterizer {
                     if aux_scalar { st.modes[s_idx].as_mut().unwrap().0.mark_dab(dab, &c.batch.style, c.extent, pad); }
                     if let Some(rm) = st.reduced { st.modes[rm.index()].as_mut().unwrap().0.mark_dab(dab, &c.batch.style, c.extent, pad); }
                 } else if let Some(ss) = second_style.as_ref() {
+                    let hit = second_hit_dab(&dab);
+                    if !dab_is_fed(ss.rendering.accumulation, &hit) { continue; }
                     ensure(st, StorageMode::Scalar, s_res);
-                    st.modes[s_idx].as_mut().unwrap().0.mark_dab(second_hit_dab(&dab), ss, c.extent, 0);
+                    st.modes[s_idx].as_mut().unwrap().0.mark_dab(hit, ss, c.extent, 0);
+                    if pigment_ctx.is_some_and(|ctx| ctx.differs(&hit)) { ensure_pigment(st); st.second_pigment.as_mut().unwrap().0.mark_dab(hit, ss, c.extent, 0); }
                 }
             }
             if c.stroke_end { flush(&mut cur, &mut rooms, &mut total); }
@@ -7870,6 +7964,13 @@ impl WgpuRasterizer {
                 .map(|a| (a.storage, a.constant_rgb));
             resolve_batch_slices(batch, dabs, extent, is_mask, self.device.working_space(), self.document_color.depth, existing, live_edit)
         };
+        let saved_preview = preview.then(|| (self.stamp.frame_page_damage.get(&batch.target).cloned(), self.stamp.frame_page_slots.get(&batch.target).cloned()));
+        let restore_preview = |stamp: &mut StampEngine, saved| {
+            if let Some((d, s)) = saved {
+                if let Some(d) = d { stamp.frame_page_damage.insert(batch.target, d); } else { stamp.frame_page_damage.remove(&batch.target); }
+                if let Some(s) = s { stamp.frame_page_slots.insert(batch.target, s); } else { stamp.frame_page_slots.remove(&batch.target); }
+            }
+        };
         let mut total_damage = PixelRect::EMPTY;
         for (idx, slice) in slices.as_slice().iter().enumerate() {
             let (s, e) = slice.range;
@@ -7890,10 +7991,12 @@ impl WgpuRasterizer {
             let damage = self.encode_stamp_primaries(encoder, cur_batch, primaries, dabs, opens, preview, view, allow_display_preview, live_plan)?;
             if !damage.is_empty() && wet_edge(&cur_batch.style, is_mask)
                 && !self.encode_edge_depth(encoder, &cur_batch.style, is_mask, primaries, dabs, preview)?
-            {
-                return Ok(PixelRect::EMPTY);
-            }
-            let slice_damage = if hits.is_empty() { damage } else { damage.union(self.encode_second_hits(encoder, cur_batch, hits, dabs, preview)?) };
+            { restore_preview(&mut self.stamp, saved_preview); return Ok(PixelRect::EMPTY); }
+            let slice_damage = if hits.is_empty() { damage } else {
+                let sec = self.encode_second_hits(encoder, cur_batch, hits, dabs, preview)?;
+                if preview && self.stamp.active.as_ref().is_none_or(|a| !a.has_preview_state()) { restore_preview(&mut self.stamp, saved_preview); return Ok(PixelRect::EMPTY); }
+                damage.union(sec)
+            };
             total_damage = total_damage.union(slice_damage);
         }
         Ok(total_damage)
@@ -8469,6 +8572,7 @@ impl WgpuRasterizer {
         else {
             return Ok(PixelRect::EMPTY);
         };
+        let pigment_ctx = SecondPigmentContext::from_parent(&active.style, active.constant_rgb, self.device.working_space(), active.is_mask);
         let mut style = second_accum_style(&batch.style, second);
         let second_paper = style.grain_eligibility().paper_tooth;
         let second_variants = 1 << accum_variant(&style, false);
@@ -8513,7 +8617,7 @@ impl WgpuRasterizer {
         let Some(mut touched) = self.fill_stamp_field(
             encoder, SECOND_HITS, &style, &hairlines(&dabs, &style, 0), stream.as_deref(),
             &tip.view, tip.metrics(), grain_tile, grain_axes, grain_depth, grain_lod,
-            grain_extent, &grain_view, relief, paper_tooth.as_ref(), preview,
+            grain_extent, &grain_view, relief, paper_tooth.as_ref(), preview, pigment_ctx,
         )? else {
             return Ok(PixelRect::EMPTY);
         };
@@ -8717,7 +8821,7 @@ impl WgpuRasterizer {
         };
         let filled = self.fill_stamp_field(
             encoder, EDGE_DEPTH, &layer_render::stamp_depth_style(style), &depth(dabs), stream.as_deref(),
-            &view, metrics, grain_tile, grain_axes, 0.0, 0.0, grain_extent, &grain_view, 0.0, None, preview,
+            &view, metrics, grain_tile, grain_axes, 0.0, 0.0, grain_extent, &grain_view, 0.0, None, preview, None,
         )?;
         Ok(filled.is_some())
     }
@@ -8741,21 +8845,24 @@ impl WgpuRasterizer {
         relief: f32,
         paper_tooth: Option<&PaperToothSource>,
         preview: bool,
+        pigment: Option<SecondPigmentContext>,
     ) -> Result<Option<StampFieldTouched>, GpuRasterError> {
         let extent = self.stamp.active.as_ref().unwrap().extent;
         let tile_clip = self.live_tile_grid();
         let mut page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut touched_set: BTreeSet<[u32; 2]> = BTreeSet::new();
+        let mark_fn = |d: &Dab| pigment.is_some_and(|ctx| ctx.differs(d));
+        let mark_ref = pigment.is_some().then_some(&mark_fn as &dyn Fn(&Dab) -> bool);
         for chunk in dabs.chunks(max_dry_dabs(style, dabs, 0)) {
-            let binned = bin_dabs_shifted(
+            let binned = bin_dabs_marked(
                 style, chunk, extent, tip, self.device.working_space(), StorageMode::Scalar, relief,
-                grain_tile, grain_axes, grain_extent, None, 0, None, 0, tile_clip, stream,
+                grain_tile, grain_axes, grain_extent, None, 0, None, 0, tile_clip, stream, mark_ref,
             );
             if binned.sub_tiles.is_empty() { continue; }
             let mut slot_fresh: IdMap<[u32; 2], (SlotRef, bool)> = IdMap::default();
             let mut missing = Vec::new();
-            {
+            let pigment_missing = {
                 let active = self.stamp.active.as_ref().unwrap();
                 for &coord in &binned.touched_slots {
                     touched_set.insert(coord);
@@ -8764,30 +8871,37 @@ impl WgpuRasterizer {
                         None => missing.push(coord),
                     }
                 }
-            }
+                pigment.map_or_else(Vec::new, |_| expand_second_pigment_missing(active.second_pigment.as_ref(), binned.pigment_slots.iter().copied(), binned.touched_slots.iter().copied(), preview))
+            };
             self.stamp.record_frame_checkpoint(encoder.submission(), false);
-            let allocated = if preview {
-                let Some(slots) =
-                    self.stamp.try_alloc_preview_slots(&self.device, encoder, StorageMode::Scalar, missing.len())
-                else {
+            let (allocated, pigment_alloc) = if preview {
+                let Some(scalar) = self.stamp.try_alloc_preview_slots(&self.device, encoder, StorageMode::Scalar, missing.len()) else { self.stamp.clear_preview(); return Ok(None); };
+                let Some(p_slots) = self.stamp.try_alloc_preview_slots(&self.device, encoder, StorageMode::ColorF32, pigment_missing.len()) else {
+                    if !scalar.is_empty() && let Some(pool) = self.stamp.preview_pools[StorageMode::Scalar.index()].as_mut() { pool.retire_on_submit(encoder.submission(), scalar); }
                     self.stamp.clear_preview();
                     return Ok(None);
                 };
-                slots.into_iter().map(|slot| SlotRef { block: 0, slot }).collect::<Vec<_>>()
+                let to_ref = |s: Vec<u32>| s.into_iter().map(|slot| SlotRef { block: 0, slot }).collect::<Vec<_>>();
+                (to_ref(scalar), to_ref(p_slots))
             } else {
-                let reserve = {
-                    let active = self.stamp.active.as_ref().unwrap();
-                    scalar_page_reserve(&active.style, active.is_mask, active.storage)
-                };
-                self.alloc_stamp_slots(encoder, StorageMode::Scalar, &missing, reserve)?
+                let reserve = { let a = self.stamp.active.as_ref().unwrap(); scalar_page_reserve(&a.style, a.is_mask, a.storage) };
+                (self.alloc_stamp_slots(encoder, StorageMode::Scalar, &missing, reserve)?, self.alloc_stamp_slots_in(encoder, StorageMode::ColorF32, &pigment_missing, 16, true)?)
             };
             let active = self.stamp.active.as_mut().unwrap();
-            let mut copy_pairs: Vec<(Option<SlotRef>, SlotRef)> = Vec::with_capacity(missing.len());
+            let mut copy_pairs = Vec::with_capacity(missing.len());
             for (coord, slot_ref) in missing.into_iter().zip(allocated) {
                 let base = active.fields[field].get(&coord).copied().filter(|_| preview);
                 copy_pairs.push((base, slot_ref));
                 slot_fresh.insert(coord, (slot_ref, base.is_none()));
                 active.insert_slot(Some(field), preview, coord, slot_ref);
+            }
+            let mut pigment_pairs = Vec::with_capacity(pigment_missing.len());
+            if !pigment_missing.is_empty() {
+                let sp = active.second_pigment.get_or_insert_with(SecondPigment::default);
+                for (coord, slot_ref) in pigment_missing.into_iter().zip(pigment_alloc) {
+                    pigment_pairs.push((sp.committed.get(&coord).copied().filter(|_| preview), slot_ref));
+                    if preview { sp.preview.insert(coord, slot_ref.slot); } else { sp.committed.insert(coord, slot_ref); }
+                }
             }
             for (_, origin, _) in &binned.sub_tiles {
                 let tile_rect = PixelRect::new(
@@ -8802,6 +8916,7 @@ impl WgpuRasterizer {
             let tooth_owned = paper_tooth.cloned();
             let tooth = paper_tooth_binding(&tooth_owned, style, [1.0, 1.0, 0.0, 0.0]);
             self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &copy_pairs);
+            self.dispatch_slot_ops(encoder, StorageMode::ColorF32, preview, &pigment_pairs);
             self.dispatch_binned_accum(
                 encoder, StorageMode::Scalar, preview, style, false, extent, grain_tile, grain_axes,
                 grain_depth, grain_lod, grain_view, tip_view, (0, 0), 0, &binned, &slot_fresh, tooth, None, field == EDGE_DEPTH,

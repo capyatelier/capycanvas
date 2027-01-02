@@ -861,6 +861,7 @@ pub(crate) struct BinnedBatch<T = std::ops::Range<u32>> {
     pub extras: Vec<DabExtra>,
     pub radii: Vec<[f32; 2]>,
     pub touched_slots: Vec<[u32; 2]>,
+    pub pigment_slots: Vec<[u32; 2]>,
     pub sub_tiles: Vec<([u32; 2], [u32; 2], T)>,
     pub has_extra: bool,
     pub has_grain: bool,
@@ -1670,7 +1671,7 @@ fn prepare_bins<T>(
     }
 
     (BinnedBatch {
-        tile_size, dabs: Vec::new(), encoded, sources, extras, radii, touched_slots: Vec::new(), sub_tiles: Vec::new(),
+        tile_size, dabs: Vec::new(), encoded, sources, extras, radii, touched_slots: Vec::new(), pigment_slots: Vec::new(), sub_tiles: Vec::new(),
         has_extra, has_grain, moving_grain, fractional_ceiling, tilt_fade, second_uniform, second_tail,
     }, bounds)
 }
@@ -1682,15 +1683,30 @@ pub(crate) fn bin_dabs_shifted(
     grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, stroke_scale: Option<[f32; 2]>,
     first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
 ) -> BinnedBatch {
+    bin_dabs_marked(style, dabs, extent, tip, space, storage, relief, grain_tile, grain_axes, grain_extent, reduced_pitch, display_shift, stroke_scale, first_stroke_dab, tile_clip, edit_stream, None)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bin_dabs_marked(
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace, storage: StorageMode, relief: f32,
+    grain_tile: [f32; 4], grain_axes: [f32; 4], grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32,
+    stroke_scale: Option<[f32; 2]>, first_stroke_dab: u64, tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
+    mark_pigment: Option<&dyn Fn(&Dab) -> bool>,
+) -> BinnedBatch {
     let (mut batch, bounds) = prepare_bins(
         style, dabs, extent, tip, space, storage, relief, grain_tile, grain_axes,
         grain_extent, reduced_pitch, display_shift, stroke_scale, first_stroke_dab, tile_clip, edit_stream,
     );
     let (pad, copies, mut grid, mut total) = (reduced_pitch.unwrap_or(0), style.copies(), SlotGrid::new(&bounds, batch.tile_size), 0usize);
-    for tile in (0..bounds.len()).flat_map(|i| dab_tiles(&bounds, &batch.encoded, batch.tile_size, pad, extent, i)) {
-        *grid.cell_mut(tile) += 1;
-        total += 1;
+    let mut pigment_set = std::collections::BTreeSet::new();
+    for i in 0..bounds.len() {
+        let differs = mark_pigment.is_some_and(|f| f(&dabs[batch.sources[i] as usize]));
+        for tile in dab_tiles(&bounds, &batch.encoded, batch.tile_size, pad, extent, i) {
+            *grid.cell_mut(tile) += 1;
+            if differs { pigment_set.insert([tile[0] / grid.side, tile[1] / grid.side]); }
+            total += 1;
+        }
     }
+    batch.pigment_slots = pigment_set.into_iter().collect();
     let mut cursor = 0u32;
     grid.finish(&mut batch, |count| { let start = cursor; cursor += std::mem::replace(count, start); (cursor != start).then_some(start..cursor) });
     batch.dabs = vec![CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; total];

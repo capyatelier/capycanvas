@@ -322,17 +322,10 @@ impl SlotPool {
             && self.reserved == 0
     }
 
+    fn next_capacity(&self, count: usize) -> Option<u32> { let e = self.next_fresh.saturating_add(count.saturating_sub(self.free.len()) as u32); (e > self.capacity).then(|| e.next_power_of_two().min(self.max_slots)) }
     pub fn growth_bytes(&mut self, count: usize) -> u64 {
         self.reclaim_completed();
-        let from_free = count.min(self.free.len());
-        let fresh_needed = (count - from_free) as u32;
-        let next_end = self.next_fresh + fresh_needed;
-        if next_end > self.capacity {
-            let new_capacity = next_end.next_power_of_two().min(self.max_slots);
-            u64::from(new_capacity) * self.mode.slot_bytes()
-        } else {
-            0
-        }
+        self.next_capacity(count).map_or(0, |cap| u64::from(cap) * self.mode.slot_bytes())
     }
 
     pub fn can_allocate(&mut self, count: usize) -> bool {
@@ -340,11 +333,11 @@ impl SlotPool {
         u64::from(self.max_slots.saturating_sub(self.in_use_slots())) >= count as u64
     }
 
-    pub fn can_allocate_within(&mut self, count: usize, tier: &residency::Tier) -> bool {
+    pub fn can_allocate_within(&mut self, count: usize, plan: usize, tier: &residency::Tier) -> bool {
         if !self.can_allocate(count) {
             return false;
         }
-        let growth = self.growth_bytes(count);
+        let growth = self.growth_bytes(count.max(plan));
         growth == 0 || tier.headroom(residency::Class::Visible) >= growth
     }
 
@@ -410,12 +403,8 @@ impl SlotPool {
         }
     }
 
-    pub fn alloc_many(
-        &mut self,
-        device: &PipelineDevice,
-        encoder: &mut submission::CommandEncoder,
-        count: usize,
-    ) -> Result<Vec<u32>, GpuRasterError> {
+    pub fn alloc_many(&mut self, device: &PipelineDevice, encoder: &mut submission::CommandEncoder, count: usize) -> Result<Vec<u32>, GpuRasterError> { self.alloc_many_planned(device, encoder, count, count) }
+    pub fn alloc_many_planned(&mut self, device: &PipelineDevice, encoder: &mut submission::CommandEncoder, count: usize, plan: usize) -> Result<Vec<u32>, GpuRasterError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -425,11 +414,9 @@ impl SlotPool {
         let previous_next_fresh = self.next_fresh;
         let from_free = count.min(self.free.len());
         let fresh_needed = (count - from_free) as u32;
-        let next_end = self.next_fresh + fresh_needed;
-        let previous_buffer = if next_end > self.capacity {
+        let previous_buffer = if let Some(new_capacity) = self.next_capacity(count.max(plan)) {
             let old_capacity = self.capacity;
             let old_bytes = u64::from(old_capacity) * self.mode.slot_bytes();
-            let new_capacity = next_end.next_power_of_two().min(self.max_slots);
             let new_bytes = u64::from(new_capacity) * self.mode.slot_bytes();
             let new_buffer = Arc::new(ChargedBuffer {
                 buffer: Self::create_buffer(device, new_bytes),
@@ -828,6 +815,10 @@ impl SlotPool {
     pub fn has_duplicate_free_slots(&self) -> bool {
         let mut seen = std::collections::HashSet::with_capacity(self.free.len());
         self.free.iter().any(|&slot| !seen.insert(slot))
+    }
+
+    pub fn pending_growth_count(&self) -> usize {
+        self.pending_allocs.iter().filter(|a| a.previous_buffer.is_some()).count()
     }
 }
 

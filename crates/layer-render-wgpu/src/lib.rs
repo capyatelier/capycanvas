@@ -5385,6 +5385,7 @@ impl WgpuRasterizer {
         let navigator_revision = self.navigator.revision;
         let had_settling = self.settling.is_some();
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun, now);
+        self.stamp.clear_approved_preview();
         self.reconcile_stamp_frame();
         if result.is_err() || self.metrics.submissions == submitted {
             self.stamp.clear_contact_tip_reservation();

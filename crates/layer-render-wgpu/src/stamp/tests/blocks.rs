@@ -3437,6 +3437,114 @@ fn mixed_resident_pages_and_child_only_reservation_resolve_plan_and_retire_by_pa
     r.stamp.force_reclaim_all();
     assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().reserved_slots(), 0);
     assert_eq!(r.stamp.pools[StorageMode::ColorSdr.index()].as_ref().unwrap().reserved_slots(), 0);
+
+    let wide = [2560u32, 256];
+    let wide_doc = doc_with_color(wide, sdr);
+    let wide_tid = target(&wide_doc);
+    let mut rw = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    set_block_caps(&mut rw, &[(StorageMode::Scalar, 320), (StorageMode::ColorF32, 16)]);
+    let red_rgb = [0.9, 0.1, 0.1, 1.0];
+    let blue_rgb = [0.1, 0.2, 0.9, 1.0];
+    let mut sym_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    sym_style.stroke_color = Some([red_rgb[0], red_rgb[1], red_rgb[2]]);
+    sym_style.symmetry = Some(layer_render::DabSymmetry {
+        guide: Symmetry { center: Point { x: 1280.0, y: 128.0 }, axis: Point { x: 0.0, y: -1.0 }, mode: SymmetryMode::Mirror, sections: 2 },
+        placed: true,
+    });
+    sym_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+    let mut ten_pages = Vec::new();
+    for px in 0..10u32 {
+        let pos = [px as f32 * 256.0 + 32.0, 32.0];
+        ten_pages.push(make_dab(pos, 14.0, red_rgb, 1.0, 1.0));
+        ten_pages.push(make_dab(pos, 14.0, red_rgb, 1.0, 1.0).as_second_tip());
+    }
+    let b_ten = make_batch(wide_tid, 10, DabBatchKind::Persistent, true, false, 0, ten_pages.len() as u32, sym_style.clone(), wide);
+    submit_ready(&mut rw, FramePacket { reset_layers: true, dabs: &ten_pages, dab_batches: &[b_ten], ..packet(wide_doc.scene(), wide) }).unwrap();
+    {
+        let a = rw.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, StorageMode::Scalar);
+        assert!(!a.mixed_primaries);
+        assert!(a.second_pigment.is_none());
+        assert_eq!(rw.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().block_count(), 0);
+        assert_eq!(rw.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().reserved_slots(), 0);
+    }
+
+    let mut off_blue_0 = make_dab([-200.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    off_blue_0.live = off_blue_0.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mut off_blue_1 = make_dab([2760.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    off_blue_1.live = off_blue_1.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mut same_red_diff_size = make_dab([32.0, 96.0], 14.0, red_rgb, 1.0, 1.0).as_second_tip();
+    same_red_diff_size.live = same_red_diff_size.live.with_base_colors(Some([red_rgb, blue_rgb]));
+    same_red_diff_size.live.size_scale = 1.5;
+    let off_dabs = [off_blue_0, off_blue_1, same_red_diff_size, make_dab([2528.0, 96.0], 14.0, red_rgb, 1.0, 1.0).as_second_tip()];
+    let b_off = make_batch(wide_tid, 10, DabBatchKind::Persistent, false, false, 0, off_dabs.len() as u32, sym_style.clone(), wide);
+    let pkt_off = FramePacket { dabs: &off_dabs, dab_batches: &[b_off], ..packet(wide_doc.scene(), wide) };
+    assert_eq!(rw.plan_stamp_extra_bytes(pkt_off), 0);
+    submit_ready(&mut rw, pkt_off).unwrap();
+    assert!(rw.stamp.active.as_ref().unwrap().second_pigment.is_none());
+    assert_eq!(rw.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().block_count(), 0);
+
+    let mut mirror_p10_blue = make_dab([2528.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    mirror_p10_blue.live = mirror_p10_blue.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mirror_only = [off_blue_0, mirror_p10_blue];
+    let b_mir = make_batch(wide_tid, 10, DabBatchKind::Persistent, false, false, 0, 2, sym_style.clone(), wide);
+    let pkt_mir = FramePacket { dabs: &mirror_only, dab_batches: &[b_mir], ..packet(wide_doc.scene(), wide) };
+    assert_eq!(rw.plan_stamp_extra_bytes(pkt_mir), 0);
+    submit_ready(&mut rw, pkt_mir).unwrap();
+    {
+        let a = rw.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, StorageMode::Scalar);
+        assert!(!a.mixed_primaries);
+        for px in 0..10u32 { assert_eq!(a.page_primary_mode([px, 0]), Some(StorageMode::Scalar)); }
+        let sp = a.second_pigment.as_ref().expect("one mirror pigment slot");
+        assert_eq!(sp.committed.len(), 1);
+        assert!(sp.committed.contains_key(&[39, 0]));
+        assert_eq!(sp.page_blocks.len(), 1);
+        assert!(sp.page_blocks.contains_key(&[9, 0]));
+        assert!(a.page_blocks[StorageMode::ColorF32.index()].is_empty());
+        assert_eq!(rw.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().reserved_slots(), 16);
+    }
+
+    let mut return_red_new_slot = make_dab([2208.0, 32.0], 14.0, red_rgb, 1.0, 1.0).as_second_tip();
+    return_red_new_slot.live = return_red_new_slot.live.with_base_colors(Some([red_rgb, red_rgb]));
+    let mut return_red_p10 = make_dab([2464.0, 32.0], 14.0, red_rgb, 1.0, 1.0).as_second_tip();
+    return_red_p10.live = return_red_p10.live.with_base_colors(Some([red_rgb, red_rgb]));
+    let mut revisit_blue = make_dab([2528.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    revisit_blue.live = revisit_blue.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mut second_blue_p9 = make_dab([2272.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    second_blue_p9.live = second_blue_p9.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let ret_dabs = [return_red_new_slot, return_red_p10, off_blue_0, revisit_blue];
+    let b_ret = make_batch(wide_tid, 10, DabBatchKind::Persistent, false, false, 0, ret_dabs.len() as u32, sym_style.clone(), wide);
+    let pkt_ret = FramePacket { dabs: &ret_dabs, dab_batches: &[b_ret], ..packet(wide_doc.scene(), wide) };
+    assert_eq!(rw.plan_stamp_extra_bytes(pkt_ret), 0);
+    submit_ready(&mut rw, pkt_ret).unwrap();
+    {
+        let sp = rw.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap();
+        assert_eq!(sp.committed.len(), 1, "return to red adds zero pigment slots");
+        assert!(sp.committed.contains_key(&[39, 0]));
+        assert_eq!(sp.page_blocks.len(), 1);
+    }
+
+    let p9_blue_dabs = [off_blue_0, second_blue_p9];
+    let b_p9 = make_batch(wide_tid, 10, DabBatchKind::Persistent, false, false, 0, 2, sym_style, wide);
+    let pkt_p9 = FramePacket { dabs: &p9_blue_dabs, dab_batches: &[b_p9], ..packet(wide_doc.scene(), wide) };
+    assert_eq!(rw.plan_stamp_extra_bytes(pkt_p9), 16 * StorageMode::ColorF32.slot_bytes());
+    submit_ready(&mut rw, pkt_p9).unwrap();
+    {
+        let sp = rw.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap();
+        assert_eq!(sp.committed.len(), 2);
+        assert!(sp.committed.contains_key(&[39, 0]) && sp.committed.contains_key(&[35, 0]));
+        assert!(!sp.committed.contains_key(&[34, 0]) && !sp.committed.contains_key(&[38, 0]));
+        assert_eq!(sp.page_blocks.len(), 2);
+    }
+
+    let active = rw.stamp.active.take().unwrap();
+    rw.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut rw, "10-page mirror second_pigment retire");
 }
 
 #[test]
@@ -4041,6 +4149,347 @@ fn partial_dry_preview_refuses_lower_page_across_chunks_and_child_only() {
         let active = r.stamp.active.as_ref().unwrap();
         assert!(active.preview_slots.is_empty() && active.preview_fields[SECOND_HITS].is_empty());
     }
+
+    let wide = [2560u32, 256];
+    let wide_doc = doc_with_color(wide, sdr);
+    let wide_tid = target(&wide_doc);
+    let mut rw = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    let red_rgb = [0.9, 0.1, 0.1, 1.0];
+    let blue_rgb = [0.1, 0.2, 0.9, 1.0];
+    let mut sym_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    sym_style.stroke_color = Some([red_rgb[0], red_rgb[1], red_rgb[2]]);
+    sym_style.symmetry = Some(layer_render::DabSymmetry {
+        guide: Symmetry { center: Point { x: 1280.0, y: 128.0 }, axis: Point { x: 0.0, y: -1.0 }, mode: SymmetryMode::Mirror, sections: 2 },
+        placed: true,
+    });
+    sym_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+    let mut init_ten = Vec::new();
+    for px in 0..10u32 {
+        let pos = [px as f32 * 256.0 + 32.0, 32.0];
+        init_ten.push(make_dab(pos, 14.0, red_rgb, 1.0, 1.0));
+        init_ten.push(make_dab(pos, 14.0, red_rgb, 1.0, 1.0).as_second_tip());
+    }
+    submit_ready(&mut rw, FramePacket {
+        reset_layers: true,
+        dabs: &init_ten,
+        dab_batches: &[make_batch(wide_tid, 11, DabBatchKind::Persistent, true, false, 0, init_ten.len() as u32, sym_style.clone(), wide)],
+        ..packet(wide_doc.scene(), wide)
+    }).unwrap();
+
+    let mut off_blue_0 = make_dab([-200.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    off_blue_0.live = off_blue_0.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mut off_blue_1 = make_dab([2760.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    off_blue_1.live = off_blue_1.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let bp_off = make_batch(wide_tid, 11, DabBatchKind::Preview, false, false, 0, 2, sym_style.clone(), wide);
+    assert_eq!(rw.preflight_stamp_preview(&bp_off, &[off_blue_0, off_blue_1], view(wide)), StampPreviewPreflight::Ready);
+    submit_ready(&mut rw, FramePacket { dabs: &[off_blue_0, off_blue_1], dab_batches: &[bp_off], ..packet(wide_doc.scene(), wide) }).unwrap();
+    assert!(rw.stamp.active.as_ref().unwrap().second_pigment.is_none());
+    assert!(rw.stamp.preview_pools[StorageMode::ColorF32.index()].is_none());
+
+    let mut mir_blue = make_dab([2528.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    mir_blue.live = mir_blue.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let mir_pair = [off_blue_0, mir_blue];
+    let bp_mir = make_batch(wide_tid, 11, DabBatchKind::Preview, false, false, 0, 2, sym_style.clone(), wide);
+    assert_eq!(rw.preflight_stamp_preview(&bp_mir, &mir_pair, view(wide)), StampPreviewPreflight::Ready);
+    submit_ready(&mut rw, FramePacket { dabs: &mir_pair, dab_batches: std::slice::from_ref(&bp_mir), ..packet(wide_doc.scene(), wide) }).unwrap();
+    {
+        let a = rw.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, StorageMode::Scalar);
+        assert!(!a.mixed_primaries);
+        let sp = a.second_pigment.as_ref().expect("preview mirror pigment slot");
+        assert!(sp.committed.is_empty() && sp.page_blocks.is_empty());
+        assert_eq!(sp.preview.len(), 1);
+        assert!(sp.preview.contains_key(&[39, 0]));
+    }
+
+    let mut red_new = make_dab([2208.0, 32.0], 14.0, red_rgb, 1.0, 1.0).as_second_tip();
+    red_new.live = red_new.live.with_base_colors(Some([red_rgb, red_rgb]));
+    let ret_prev = [red_new, off_blue_0, mir_blue];
+    let bp_ret = make_batch(wide_tid, 11, DabBatchKind::Preview, false, false, 0, 3, sym_style.clone(), wide);
+    assert_eq!(rw.preflight_stamp_preview(&bp_ret, &ret_prev, view(wide)), StampPreviewPreflight::Ready);
+    submit_ready(&mut rw, FramePacket { dabs: &ret_prev, dab_batches: &[bp_ret], ..packet(wide_doc.scene(), wide) }).unwrap();
+    {
+        let sp = rw.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap();
+        assert_eq!(sp.preview.len(), 1, "red return in preview needs no pigment slot");
+        assert!(sp.preview.contains_key(&[39, 0]) && !sp.preview.contains_key(&[34, 0]));
+    }
+
+    rw.stamp.clear_preview();
+    complete(&rw);
+    rw.stamp.reconcile_pools();
+    rw.stamp.preview_pools[StorageMode::ColorF32.index()] = Some(SlotPool::with_initial_capacity(
+        &rw.device, &rw.stamp.preview_tier, StorageMode::ColorF32, 1, 1,
+    ));
+    let mut enc_seed = rw.preview_encoder("seed-preview-1");
+    rw.encode_stamp_batch(&mut enc_seed, &bp_mir, &mir_pair, true, view(wide), false).unwrap();
+    enc_seed.submit(&rw.queue);
+    complete(&rw);
+    assert_eq!(rw.preflight_stamp_preview(&bp_mir, &mir_pair, view(wide)), StampPreviewPreflight::Ready);
+    let mut second_blue = make_dab([2272.0, 32.0], 14.0, blue_rgb, 1.0, 1.0).as_second_tip();
+    second_blue.live = second_blue.live.with_base_colors(Some([blue_rgb, blue_rgb]));
+    let ext_pair = [off_blue_0, second_blue];
+    let bp_ext = make_batch(wide_tid, 11, DabBatchKind::Preview, false, false, 0, 2, sym_style, wide);
+    assert_ne!(rw.preflight_stamp_preview(&bp_ext, &ext_pair, view(wide)), StampPreviewPreflight::Ready);
+
+    let active = rw.stamp.active.take().unwrap();
+    rw.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut rw, "10-page preview mirror second_pigment retire");
+}
+
+#[test]
+fn preview_pool_grows_once_for_approved_scalar_demand_and_preserves_old_preview_on_refusal() {
+    let extent = [1024u32, 1024];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.stroke_color = Some([red[0], red[1], red[2]]);
+    style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    let sec_st = second_accum_style(&style, second_field(&style, false).unwrap());
+    let warm = |rw: &mut WgpuRasterizer| {
+        submit_ready(rw, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+        complete(rw);
+        pollster::block_on(rw.compilation.prepare_all(
+            std::iter::once(&rw.pipelines.stamp.copy_slots)
+                .chain(rw.pipelines.stamp.second_pipelines(StorageMode::Scalar, 1 << accum_variant(&sec_st, false), draws_half_pages(sdr.depth, false), style_resolve_route(&style, false), false, false))
+                .chain(rw.pipelines.stamp.mode_pipelines_for(StorageMode::Scalar, accum_variants(&style, false), draws_half_pages(sdr.depth, false), false, false)),
+        )).unwrap();
+    };
+    warm(&mut r);
+    let old_dabs: Vec<Dab> = (0..4u32).map(|i| make_dab([32.0 + 64.0 * i as f32, 32.0], 10.0, red, 1.0, 1.0)).collect();
+    let b_old = DabBatch {
+        stroke_id: StrokeId::transient(1),
+        ..make_batch(tid, 1, DabBatchKind::Preview, true, false, 0, old_dabs.len() as u32, style.clone(), extent)
+    };
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(1), 1, tid, layer_render::LiveEditFrameMode::Preview)));
+    submit_ready(&mut r, FramePacket { dabs: &old_dabs, dab_batches: std::slice::from_ref(&b_old), ..packet(doc.scene(), extent) }).unwrap();
+    r.set_live_edit_frame(None);
+    complete(&r);
+    assert_eq!(r.stamp.active.as_ref().unwrap().stroke_id, StrokeId::transient(1));
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+    let old_px = canonical_pixels(&mut r);
+
+    let mut dabs_2x68 = Vec::with_capacity(136);
+    for i in 0..68u32 {
+        let pos = [32.0 + 64.0 * (i % 16) as f32, 32.0 + 64.0 * (i / 16) as f32];
+        dabs_2x68.push(make_dab(pos, 10.0, red, 1.0, 1.0));
+        dabs_2x68.push(make_dab(pos, 10.0, red, 1.0, 1.0).as_second_tip());
+    }
+    let b_new = DabBatch {
+        stroke_id: StrokeId::transient(2),
+        ..make_batch(tid, 2, DabBatchKind::Preview, true, false, 0, dabs_2x68.len() as u32, style.clone(), extent)
+    };
+
+    let base_used = r.stamp.preview_tier.used();
+    assert_eq!(base_used, 64 * StorageMode::Scalar.slot_bytes());
+    r.stamp.preview_tier.set_limit(base_used + 3 * 512 * 1024, 0);
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(2), 2, tid, layer_render::LiveEditFrameMode::Preview)));
+    assert_eq!(r.preflight_stamp_preview(&b_new, &dabs_2x68, view(extent)), StampPreviewPreflight::Refused);
+    submit_ready(&mut r, FramePacket { dabs: &dabs_2x68, dab_batches: std::slice::from_ref(&b_new), ..packet(doc.scene(), extent) }).unwrap();
+    r.set_live_edit_frame(None);
+    complete(&r);
+    assert_eq!(r.stamp.active.as_ref().unwrap().stroke_id, StrokeId::transient(1), "old preview survives when room is missing");
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+    assert_pixels_exact(&canonical_pixels(&mut r), &old_px, "old preview pixels preserved on refusal");
+
+    r.stamp.preview_tier.set_limit(base_used + 5 * 512 * 1024, 0);
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(2), 3, tid, layer_render::LiveEditFrameMode::Preview)));
+    assert_eq!(r.preflight_stamp_preview(&b_new, &dabs_2x68, view(extent)), StampPreviewPreflight::Ready);
+    submit_ready(&mut r, FramePacket { dabs: &dabs_2x68, dab_batches: std::slice::from_ref(&b_new), ..packet(doc.scene(), extent) }).unwrap();
+    r.set_live_edit_frame(None);
+    complete(&r);
+    {
+        let a = r.stamp.active.as_ref().expect("approved 2x68 frame must succeed inside 2.5 MiB headroom");
+        assert_eq!(a.stroke_id, StrokeId::transient(2));
+        assert_eq!(a.preview_slots.len(), 68);
+        assert_eq!(a.preview_fields[SECOND_HITS].len(), 68);
+        assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 256);
+    }
+
+    let mut r_cnt = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    warm(&mut r_cnt);
+    r_cnt.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(1), 1, tid, layer_render::LiveEditFrameMode::Preview)));
+    submit_ready(&mut r_cnt, FramePacket { dabs: &old_dabs, dab_batches: std::slice::from_ref(&b_old), ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r_cnt);
+    r_cnt.stamp.preview_tier.set_limit(base_used + 5 * 512 * 1024, 0);
+    assert_eq!(r_cnt.preflight_stamp_preview(&b_new, &dabs_2x68, view(extent)), StampPreviewPreflight::Ready);
+    let mut enc = r_cnt.preview_encoder("count-scalar-growths");
+    r_cnt.stamp.clear_preview_for_frame(enc.submission());
+    let dmg = r_cnt.encode_stamp_batch(&mut enc, &b_new, &dabs_2x68, true, view(extent), false).unwrap();
+    assert!(!dmg.is_empty());
+    let pool = r_cnt.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap();
+    assert_eq!(pool.pending_growth_count(), 1, "Scalar pool grows once from 64 to 256");
+    assert_eq!(pool.capacity, 256);
+    enc.submit(&r_cnt.queue);
+    r_cnt.set_live_edit_frame(None);
+    complete(&r_cnt);
+    let active = r_cnt.stamp.active.take().unwrap();
+    r_cnt.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut r_cnt, "single-growth scalar retire");
+}
+
+#[test]
+fn preview_cold_f32_pool_allocates_once_for_40_primary_and_40_pigment() {
+    let extent = [1024u32, 1024];
+    let f32_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, f32_color);
+    let tid = target(&doc);
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+    let hdr_f32 = [70000.0, 0.2, 0.9, 1.0];
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.stroke_color = Some([red[0], red[1], red[2]]);
+    style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+
+    let mut dabs = Vec::with_capacity(80);
+    for i in 0..40u32 {
+        let pos = [32.0 + 64.0 * (i % 16) as f32, 32.0 + 64.0 * (i / 16) as f32];
+        dabs.push(make_dab(pos, 10.0, if i == 0 { hdr_f32 } else { red }, 1.0, 1.0));
+        let mut c = make_dab(pos, 10.0, blue, 1.0, 1.0).as_second_tip();
+        c.live = c.live.with_base_colors(Some([blue, blue]));
+        dabs.push(c);
+    }
+    let b = DabBatch {
+        stroke_id: StrokeId::transient(1),
+        ..make_batch(tid, 1, DabBatchKind::Preview, true, false, 0, dabs.len() as u32, style.clone(), extent)
+    };
+
+    let mut r = WgpuRasterizer::new_native_headless(f32_color).unwrap();
+    submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let sec_st = second_accum_style(&style, second_field(&style, false).unwrap());
+    let half = draws_half_pages(r.document_color.depth, false);
+    pollster::block_on(r.compilation.prepare_all(
+        std::iter::once(&r.pipelines.stamp.copy_slots)
+            .chain(r.pipelines.stamp.second_pipelines(StorageMode::ColorF32, 1 << accum_variant(&sec_st, false), half, style_resolve_route(&style, false), false, false))
+            .chain(r.pipelines.stamp.mode_pipelines_for(StorageMode::ColorF32, accum_variants(&style, false), half, false, false)),
+    )).unwrap();
+    assert!(r.stamp.preview_pools[StorageMode::ColorF32.index()].is_none());
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_none());
+
+    let exact_cold_bytes = 128 * StorageMode::ColorF32.slot_bytes() + 64 * StorageMode::Scalar.slot_bytes();
+    r.stamp.preview_tier.set_limit(exact_cold_bytes, 0);
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(1), 1, tid, layer_render::LiveEditFrameMode::Preview)));
+    assert_eq!(r.preflight_stamp_preview(&b, &dabs, view(extent)), StampPreviewPreflight::Ready);
+    let mut enc = r.preview_encoder("cold-40-40-f32");
+    let dmg = r.encode_stamp_batch(&mut enc, &b, &dabs, true, view(extent), false).unwrap();
+    assert!(!dmg.is_empty(), "cold 40+40 F32 preview must fit in one 8 MiB allocation");
+    let f32_pool = r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap();
+    assert_eq!(f32_pool.capacity, 128);
+    assert_eq!(f32_pool.pending_growth_count(), 0, "cold 40+40 F32 pool must allocate 8 MiB once, not 4 + 8");
+    assert_eq!(r.stamp.preview_tier.used(), exact_cold_bytes);
+    let a = r.stamp.active.as_ref().unwrap();
+    assert_eq!(a.preview_slots.len(), 40);
+    assert_eq!(a.second_pigment.as_ref().unwrap().preview.len(), 40);
+    enc.submit(&r.queue);
+    r.set_live_edit_frame(None);
+    complete(&r);
+    let active = r.stamp.active.take().unwrap();
+    r.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut r, "cold 40+40 f32 retire");
+}
+
+#[test]
+fn discarded_approved_preview_does_not_grow_next_small_preview() {
+    let extent = [1024u32, 1024];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.stroke_color = Some([red[0], red[1], red[2]]);
+    style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let sec_st = second_accum_style(&style, second_field(&style, false).unwrap());
+    pollster::block_on(r.compilation.prepare_all(
+        std::iter::once(&r.pipelines.stamp.copy_slots)
+            .chain(r.pipelines.stamp.second_pipelines(StorageMode::Scalar, 1 << accum_variant(&sec_st, false), draws_half_pages(sdr.depth, false), style_resolve_route(&style, false), false, false))
+            .chain(r.pipelines.stamp.mode_pipelines_for(StorageMode::Scalar, accum_variants(&style, false), draws_half_pages(sdr.depth, false), false, false)),
+    )).unwrap();
+    let small_dabs: Vec<Dab> = (0..4u32).map(|i| make_dab([32.0 + 64.0 * i as f32, 32.0], 10.0, red, 1.0, 1.0)).collect();
+    let b_old = DabBatch {
+        stroke_id: StrokeId::transient(1),
+        ..make_batch(tid, 1, DabBatchKind::Preview, true, false, 0, small_dabs.len() as u32, style.clone(), extent)
+    };
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(1), 1, tid, layer_render::LiveEditFrameMode::Preview)));
+    submit_ready(&mut r, FramePacket { dabs: &small_dabs, dab_batches: std::slice::from_ref(&b_old), ..packet(doc.scene(), extent) }).unwrap();
+    r.set_live_edit_frame(None);
+    complete(&r);
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+
+    let mut big_dabs = Vec::with_capacity(136);
+    for i in 0..68u32 {
+        let pos = [32.0 + 64.0 * (i % 16) as f32, 32.0 + 64.0 * (i / 16) as f32];
+        big_dabs.push(make_dab(pos, 10.0, red, 1.0, 1.0));
+        big_dabs.push(make_dab(pos, 10.0, red, 1.0, 1.0).as_second_tip());
+    }
+    let b_big = DabBatch {
+        stroke_id: StrokeId::transient(2),
+        ..make_batch(tid, 2, DabBatchKind::Preview, true, false, 0, big_dabs.len() as u32, style.clone(), extent)
+    };
+    let base_used = r.stamp.preview_tier.used();
+    r.stamp.preview_tier.set_limit(base_used + 5 * 512 * 1024, 0);
+
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(2), 2, tid, layer_render::LiveEditFrameMode::Preview)));
+    assert_eq!(r.preflight_stamp_preview(&b_big, &big_dabs, view(extent)), StampPreviewPreflight::Ready);
+    let mut enc_disc = r.preview_encoder("discard-approved-big");
+    r.stamp.clear_preview_for_frame(enc_disc.submission());
+    let big_dmg = r.encode_stamp_batch(&mut enc_disc, &b_big, &big_dabs, true, view(extent), false).unwrap();
+    assert!(!big_dmg.is_empty());
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 256);
+    drop(enc_disc);
+    r.stamp.reconcile_pools();
+    r.set_live_edit_frame(None);
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+
+    let b_small_next = make_batch(tid, 3, DabBatchKind::Preview, true, false, 0, small_dabs.len() as u32, style.clone(), extent);
+    let mut enc_small = r.preview_encoder("small-after-discard");
+    r.stamp.clear_preview_for_frame(enc_small.submission());
+    let small_dmg = r.encode_stamp_batch(&mut enc_small, &b_small_next, &small_dabs, true, view(extent), false).unwrap();
+    assert!(!small_dmg.is_empty());
+    let pool = r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap();
+    assert_eq!(pool.capacity, 64, "small preview after discarded large frame must not grow pool");
+    assert_eq!(pool.pending_growth_count(), 0);
+    enc_small.submit(&r.queue);
+    complete(&r);
+
+    r.set_live_edit_frame(Some(layer_render::LiveEditFrame::new(StrokeId::transient(4), 4, tid, layer_render::LiveEditFrameMode::Preview)));
+    r.test.discard_frame = true;
+    let b_big2 = DabBatch { stroke_id: StrokeId::transient(4), ..b_big };
+    submit_ready(&mut r, FramePacket { dabs: &big_dabs, dab_batches: std::slice::from_ref(&b_big2), ..packet(doc.scene(), extent) }).unwrap();
+    r.set_live_edit_frame(None);
+    assert!(!r.test.discard_frame);
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+
+    let b_ord = make_batch(tid, 5, DabBatchKind::Preview, true, false, 0, small_dabs.len() as u32, style, extent);
+    submit_ready(&mut r, FramePacket { dabs: &small_dabs, dab_batches: std::slice::from_ref(&b_ord), ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64, "ordinary small preview after discarded submit_frame must not grow pool");
+    let active = r.stamp.active.take().unwrap();
+    r.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut r, "discarded approved preview retire");
 }
 
 #[test]
@@ -4220,5 +4669,401 @@ fn one_batch_dry_color_split_1000_slots_late_hdr_copy_groups_and_child_prefix() 
             ..packet(doc.scene(), extent)
         }).unwrap();
         assert_pixels_exact(&canonical_pixels(&mut r_one), &canonical_pixels(&mut r_two), "child-prefix + Multiply one-batch matches two-step");
+    }
+}
+
+fn write_f32_slot_pattern(r: &WgpuRasterizer, buf: &wgpu::Buffer, slot: u32, px: [f32; 4]) {
+    let data = vec![px; (SLOT_SIDE * SLOT_SIDE) as usize];
+    r.queue.write_buffer(buf, u64::from(slot) * StorageMode::ColorF32.slot_bytes(), as_bytes(&data));
+}
+
+fn read_f32_slot(r: &WgpuRasterizer, buf: &wgpu::Buffer, slot: u32) -> Vec<[f32; 4]> {
+    let bytes = StorageMode::ColorF32.slot_bytes();
+    let staging = r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read-f32-slot"),
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read-f32-slot") });
+    enc.copy_buffer_to_buffer(buf, u64::from(slot) * bytes, &staging, 0, bytes);
+    r.queue.submit([enc.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
+    let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let view = slice.get_mapped_range().unwrap();
+    let mut out = Vec::with_capacity((SLOT_SIDE * SLOT_SIDE) as usize);
+    for chunk in view.as_chunks::<16>().0 {
+        out.push([
+            f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+            f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            f32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+        ]);
+    }
+    drop(view);
+    staging.unmap();
+    out
+}
+
+#[test]
+fn second_pigment_preview_copy_refusal_cancel_replace_f32_finish_and_contact() {
+    let extent = [1024u32, 256];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+    let green = [0.1, 0.85, 0.2, 1.0];
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.stroke_color = Some([red[0], red[1], red[2]]);
+    style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+
+    let marked = |pos: [f32; 2], c: [f32; 4]| {
+        let mut d = make_dab(pos, 14.0, c, 1.0, 1.0).as_second_tip();
+        d.live = d.live.with_base_colors(Some([c, c]));
+        d
+    };
+    let init_dabs = [
+        make_dab([32.0, 32.0], 14.0, red, 1.0, 1.0),
+        marked([32.0, 32.0], blue),
+        marked([96.0, 32.0], green),
+        marked([544.0, 32.0], blue),
+    ];
+    submit_ready(&mut r, FramePacket {
+        reset_layers: true,
+        dabs: &init_dabs,
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, init_dabs.len() as u32, style.clone(), extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    complete(&r);
+    let committed_px_before = canonical_pixels(&mut r);
+
+    let (sr0, sr1, sr_p2) = {
+        let sp = r.stamp.active.as_ref().unwrap().second_pigment.as_ref().expect("committed second_pigment");
+        assert_eq!(sp.committed.len(), 3);
+        assert_eq!(sp.page_blocks.len(), 2);
+        (sp.committed[&[0, 0]], sp.committed[&[1, 0]], sp.committed[&[8, 0]])
+    };
+    let pat0 = [0.25f32, 0.5, 0.75, 0.4];
+    let pat1 = [0.8f32, 0.2, 0.1, 0.9];
+    let pat_p2 = [0.1f32, 0.9, 0.3, 0.6];
+    let f32_buf0 = r.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().buffer(sr0.block).clone();
+    assert!(read_f32_slot(&r, &f32_buf0, sr0.slot).iter().all(|&p| p == [0.0; 4]));
+    write_f32_slot_pattern(&r, &f32_buf0, sr0.slot, pat0);
+    let f32_buf1 = r.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().buffer(sr1.block).clone();
+    write_f32_slot_pattern(&r, &f32_buf1, sr1.slot, pat1);
+    let f32_buf2 = r.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().buffer(sr_p2.block).clone();
+    write_f32_slot_pattern(&r, &f32_buf2, sr_p2.slot, pat_p2);
+
+    r.stamp.preview_pools[StorageMode::ColorF32.index()] = Some(SlotPool::with_initial_capacity(
+        &r.device, &r.stamp.preview_tier, StorageMode::ColorF32, 3, 3,
+    ));
+    let prev_f32_buf = r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap().buffer().clone();
+    for s in 0..3u32 { write_f32_slot_pattern(&r, &prev_f32_buf, s, [9.0, 9.0, 9.0, 7.0]); }
+
+    let down_over_s0 = [marked([32.0, 32.0], red)];
+    let bp_down = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent);
+    submit_ready(&mut r, FramePacket { dabs: &down_over_s0, dab_batches: std::slice::from_ref(&bp_down), ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    {
+        let a = r.stamp.active.as_ref().unwrap();
+        let sp = a.second_pigment.as_ref().unwrap();
+        assert_eq!(sp.committed.len(), 3);
+        assert_eq!(sp.page_blocks.len(), 2);
+        assert_eq!(sp.preview.len(), 2, "Down revisit over 1 of 2 colored slots copies both slots on page [0,0]");
+        assert!(sp.preview.contains_key(&[0, 0]) && sp.preview.contains_key(&[1, 0]) && !sp.preview.contains_key(&[8, 0]));
+        let p0 = read_f32_slot(&r, &prev_f32_buf, sp.preview[&[0, 0]]);
+        let p1 = read_f32_slot(&r, &prev_f32_buf, sp.preview[&[1, 0]]);
+        assert!(p0.iter().all(|&px| px == pat0));
+        assert!(p1.iter().all(|&px| px == pat1));
+    }
+
+    let new_slot_p0 = [marked([160.0, 32.0], blue)];
+    let bp_new_p0 = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent);
+    let mut enc_ext = r.preview_encoder("extend-p0-recycled");
+    let ext_dmg = r.encode_stamp_batch(&mut enc_ext, &bp_new_p0, &new_slot_p0, true, view(extent), false).unwrap();
+    assert!(!ext_dmg.is_empty());
+    enc_ext.submit(&r.queue);
+    complete(&r);
+    {
+        let sp = r.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap();
+        assert_eq!(sp.preview.len(), 3);
+        let cleared = read_f32_slot(&r, &prev_f32_buf, sp.preview[&[2, 0]]);
+        assert!(cleared.iter().all(|&px| px == [0.0; 4]), "recycled pigment slot cleared W to 0");
+    }
+
+    let committed_before = r.stamp.active.as_ref().unwrap().committed_slots.clone();
+    let sp_before = r.stamp.active.as_ref().unwrap().second_pigment.clone().unwrap();
+    r.stamp.clear_display_dirty();
+    let p1_blue = [make_dab([288.0, 32.0], 14.0, red, 1.0, 1.0), marked([288.0, 32.0], blue)];
+    let bp_p1 = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 2, style.clone(), extent);
+
+    let (sc_before, f32_before) = (
+        r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().in_use_slots(),
+        r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap().in_use_slots(),
+    );
+    let mut enc_disc = r.preview_encoder("refuse-second-alloc-discard");
+    let disc_dmg = r.encode_stamp_batch(&mut enc_disc, &bp_p1, &p1_blue, true, view(extent), false).unwrap();
+    assert!(disc_dmg.is_empty(), "refused growth discards forecast damage");
+    assert!(!r.stamp.frame_page_damage.contains_key(&tid));
+    drop(enc_disc);
+    r.stamp.reconcile_pools();
+    {
+        let a = r.stamp.active.as_ref().unwrap();
+        assert_eq!(a.committed_slots, committed_before);
+        let sp = a.second_pigment.as_ref().unwrap();
+        assert_eq!(sp.committed, sp_before.committed);
+        assert_eq!(sp.page_blocks, sp_before.page_blocks);
+        assert_eq!(sp.preview, sp_before.preview);
+        assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().in_use_slots(), sc_before);
+        assert_eq!(r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap().in_use_slots(), f32_before);
+        assert!(!r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().has_duplicate_free_slots());
+        assert!(!r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap().has_duplicate_free_slots());
+    }
+
+    let mut enc_sub = r.preview_encoder("refuse-second-alloc-submit");
+    let sub_dmg = r.encode_stamp_batch(&mut enc_sub, &bp_p1, &p1_blue, true, view(extent), false).unwrap();
+    assert!(sub_dmg.is_empty(), "refused growth on submit discards forecast damage");
+    assert!(!r.stamp.frame_page_damage.contains_key(&tid));
+    enc_sub.submit(&r.queue);
+    complete(&r);
+    r.stamp.reclaim_completed();
+    {
+        let a = r.stamp.active.as_ref().unwrap();
+        assert!(!a.has_preview_state());
+        assert_eq!(a.committed_slots, committed_before);
+        let sp = a.second_pigment.as_ref().unwrap();
+        assert_eq!(sp.committed, sp_before.committed);
+        assert_eq!(sp.page_blocks, sp_before.page_blocks);
+        assert!(sp.preview.is_empty());
+        assert_eq!(r.stamp.preview_pools[StorageMode::Scalar.index()].as_mut().unwrap().in_use_slots(), 0);
+        assert_eq!(r.stamp.preview_pools[StorageMode::ColorF32.index()].as_mut().unwrap().in_use_slots(), 0);
+        assert!(!r.stamp.preview_pools[StorageMode::Scalar.index()].as_ref().unwrap().has_duplicate_free_slots());
+        assert!(!r.stamp.preview_pools[StorageMode::ColorF32.index()].as_ref().unwrap().has_duplicate_free_slots());
+    }
+    assert!(read_f32_slot(&r, &f32_buf0, sr0.slot).iter().all(|&px| px == pat0));
+    assert!(read_f32_slot(&r, &f32_buf1, sr1.slot).iter().all(|&px| px == pat1));
+    assert!(read_f32_slot(&r, &f32_buf2, sr_p2.slot).iter().all(|&px| px == pat_p2));
+    assert_pixels_exact(&canonical_pixels(&mut r), &committed_px_before, "refused forecast keeps committed pixels");
+
+    submit_ready(&mut r, FramePacket { dabs: &down_over_s0, dab_batches: std::slice::from_ref(&bp_down), ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let mut enc_cancel_disc = r.preview_encoder("cancel-discard");
+    r.stamp.clear_preview_for_frame(enc_cancel_disc.submission());
+    drop(enc_cancel_disc);
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap().preview.len(), 2);
+
+    let mut enc_cancel_sub = r.preview_encoder("cancel-submit");
+    r.stamp.clear_preview_for_frame(enc_cancel_sub.submission());
+    enc_cancel_sub.submit(&r.queue);
+    complete(&r);
+    r.stamp.reclaim_completed();
+    assert!(r.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap().preview.is_empty());
+    assert_eq!(r.stamp.preview_pools[StorageMode::ColorF32.index()].as_mut().unwrap().in_use_slots(), 0);
+
+    submit_ready(&mut r, FramePacket { dabs: &down_over_s0, dab_batches: std::slice::from_ref(&bp_down), ..packet(doc.scene(), extent) }).unwrap();
+    complete(&r);
+    let replace_dabs = [make_dab([32.0, 96.0], 14.0, red, 1.0, 1.0)];
+    let b_rep = make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent);
+    let mut enc_rep_disc = r.preview_encoder("replace-discard");
+    r.encode_stamp_batch(&mut enc_rep_disc, &b_rep, &replace_dabs, false, view(extent), false).unwrap();
+    drop(enc_rep_disc);
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.active.as_ref().unwrap().stroke_id, StrokeId(1));
+    assert_eq!(r.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap().committed.len(), 3);
+    assert_eq!(r.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap().preview.len(), 2);
+
+    submit_ready(&mut r, FramePacket { dabs: &replace_dabs, dab_batches: &[b_rep], ..packet(doc.scene(), extent) }).unwrap();
+    submit_settled(&mut r, FramePacket {
+        dabs: &[],
+        dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+        ..packet(doc.scene(), extent)
+    });
+    assert_all_pools_idle_and_unique(&mut r, "cancel and replace retire all pigment pools");
+
+    let f32_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc_f32 = doc_with_color(extent, f32_color);
+    let tid_f32 = target(&doc_f32);
+    let mut rf = WgpuRasterizer::new_native_headless(f32_color).unwrap();
+    set_block_caps(&mut rf, &[(StorageMode::ColorF32, 16), (StorageMode::Scalar, 32)]);
+    let mut fin_child = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    fin_child.rendering.alpha_threshold = 0.25;
+    let mut both_f32_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    both_f32_style.stroke_color = Some([red[0], red[1], red[2]]);
+    both_f32_style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+        style: fin_child,
+        join: SecondBrushJoin::Normal,
+        strength: 1.0,
+    }));
+    let hdr_f32 = [70000.0, 0.2, 0.9, 1.0];
+    let both_dabs = [
+        make_dab([32.0, 32.0], 14.0, red, 1.0, 1.0),
+        make_dab([96.0, 32.0], 14.0, hdr_f32, 1.0, 1.0),
+        marked([32.0, 32.0], green),
+    ];
+    let b_both = make_batch(tid_f32, 3, DabBatchKind::Persistent, true, false, 0, 3, both_f32_style.clone(), extent);
+    let pkt_both = FramePacket { reset_layers: true, dabs: &both_dabs, dab_batches: &[b_both], ..packet(doc_f32.scene(), extent) };
+    assert_eq!(
+        rf.plan_stamp_extra_bytes(pkt_both),
+        16 * StorageMode::ColorF32.slot_bytes(),
+        "primary F32 + second_pigment F32 reserve separate 16-slot blocks on the same page",
+    );
+    submit_ready(&mut rf, pkt_both).unwrap();
+    {
+        let a = rf.stamp.active.as_ref().unwrap();
+        assert_eq!(a.storage, StorageMode::ColorF32);
+        assert!(a.second_needs_finish);
+        assert!(!a.fields[SECOND_FINISHED].is_empty());
+        assert!(a.page_blocks[StorageMode::ColorF32.index()].contains_key(&[0, 0]));
+        let sp = a.second_pigment.as_ref().unwrap();
+        assert!(sp.page_blocks.contains_key(&[0, 0]));
+        assert_ne!(a.page_blocks[StorageMode::ColorF32.index()][&[0, 0]].0, sp.page_blocks[&[0, 0]].0);
+        assert_eq!(rf.stamp.pools[StorageMode::ColorF32.index()].as_ref().unwrap().reserved_slots(), 32);
+    }
+    let active = rf.stamp.active.take().unwrap();
+    rf.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut rf, "both F32 + finished child committed retire");
+
+    let mut rf_prev = WgpuRasterizer::new_native_headless(f32_color).unwrap();
+    submit_ready(&mut rf_prev, FramePacket { reset_layers: true, ..packet(doc_f32.scene(), extent) }).unwrap();
+    let warm_req = make_batch(tid_f32, 1, DabBatchKind::Preview, true, false, 0, 3, both_f32_style.clone(), extent);
+    let warm_req = DabBatch { stroke_id: StrokeId::transient(1), ..warm_req };
+    let sec_st = second_accum_style(&both_f32_style, second_field(&both_f32_style, false).unwrap());
+    pollster::block_on(rf_prev.compilation.prepare_all(
+        rf_prev.pipelines.stamp.second_pipelines(StorageMode::ColorF32, 1 << accum_variant(&sec_st, false), true, style_resolve_route(&both_f32_style, false), false, true)
+            .chain(rf_prev.pipelines.stamp.mode_pipelines_for(StorageMode::ColorF32, accum_variants(&both_f32_style, false), true, false, false)),
+    )).unwrap();
+    rf_prev.stamp.preview_pools[StorageMode::ColorF32.index()] = Some(SlotPool::with_initial_capacity(
+        &rf_prev.device, &rf_prev.stamp.preview_tier, StorageMode::ColorF32, 3, 3,
+    ));
+    let two_prim_two_pig = [
+        make_dab([32.0, 32.0], 14.0, red, 1.0, 1.0),
+        make_dab([96.0, 32.0], 14.0, hdr_f32, 1.0, 1.0),
+        marked([32.0, 32.0], green),
+        marked([96.0, 32.0], green),
+    ];
+    let b_over = DabBatch { stroke_id: StrokeId::transient(2), dab_count: 4, ..warm_req.clone() };
+    assert_ne!(
+        rf_prev.preflight_stamp_preview(&b_over, &two_prim_two_pig, view(extent)),
+        StampPreviewPreflight::Ready,
+        "combined primary F32 (2) + pigment F32 (2) = 4 exceeds 3-slot cap even though each half alone fits",
+    );
+    assert_eq!(rf_prev.preflight_stamp_preview(&warm_req, &both_dabs, view(extent)), StampPreviewPreflight::Ready);
+    let mut enc_t1 = rf_prev.preview_encoder("transient-both-f32");
+    rf_prev.encode_stamp_batch(&mut enc_t1, &warm_req, &both_dabs, true, view(extent), false).unwrap();
+    enc_t1.submit(&rf_prev.queue);
+    complete(&rf_prev);
+    assert_eq!(rf_prev.stamp.active.as_ref().unwrap().preview_slots.len(), 2);
+    assert_eq!(rf_prev.stamp.active.as_ref().unwrap().second_pigment.as_ref().unwrap().preview.len(), 1);
+    assert_eq!(rf_prev.stamp.active.as_ref().unwrap().preview_fields[SECOND_FINISHED].len(), 1);
+    rf_prev.stamp.preview_pools[StorageMode::ColorF32.index()].as_mut().unwrap().max_slots = 3;
+    assert_eq!(
+        rf_prev.preflight_stamp_preview(&DabBatch { stroke_id: StrokeId::transient(3), ..warm_req }, &both_dabs, view(extent)),
+        StampPreviewPreflight::Ready,
+        "replacing submitted transient amendment reclaims combined 3 F32 slots once",
+    );
+    assert_ne!(
+        rf_prev.preflight_stamp_preview(&b_over, &two_prim_two_pig, view(extent)),
+        StampPreviewPreflight::Ready,
+        "reclaiming 3 F32 slots once still refuses 4-slot combined demand before replacing amendment",
+    );
+    assert_eq!(rf_prev.stamp.active.as_ref().unwrap().stroke_id, StrokeId::transient(1));
+    let active = rf_prev.stamp.active.take().unwrap();
+    rf_prev.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut rf_prev, "transient both F32 + finished child retire");
+
+    let mut rc = WgpuRasterizer::new_native_headless(sdr).unwrap();
+    let contact_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let c_dabs = [make_dab([32.0, 32.0], 14.0, red, 1.0, 1.0)];
+    submit_ready(&mut rc, FramePacket {
+        reset_layers: true,
+        dabs: &c_dabs,
+        dab_batches: &[make_batch(tid, 9, DabBatchKind::Persistent, true, false, 0, 1, contact_style, extent)],
+        ..packet(doc.scene(), extent)
+    }).unwrap();
+    rc.stamp.record_contact_page_pigment([0, 0], [0.2, 0.4, 0.6]);
+    assert_eq!(rc.stamp.active.as_ref().unwrap().page_pigments.get(&[0, 0]), Some(&[0.2, 0.4, 0.6]));
+    assert!(rc.stamp.active.as_ref().unwrap().second_pigment.is_none());
+    let active = rc.stamp.active.take().unwrap();
+    rc.stamp.retire_stroke(active, None);
+    assert_all_pools_idle_and_unique(&mut rc, "contact page_pigments preserved separately");
+}
+
+#[test]
+fn second_pigment_unchanged_paths_keep_zero_f32_growth_and_exact_pixels() {
+    let extent = [512u32, 256];
+    let sdr = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, sdr);
+    let tid = target(&doc);
+    let red = [0.9, 0.1, 0.1, 1.0];
+    let blue = [0.1, 0.2, 0.9, 1.0];
+
+    for (label, join, strength, mark_child) in [
+        ("solo", None, 0.0, false),
+        ("zero_child", Some(SecondBrushJoin::Normal), 0.0, true),
+        ("fixed_normal", Some(SecondBrushJoin::Normal), 1.0, false),
+        ("multiply_join", Some(SecondBrushJoin::Multiply), 1.0, true),
+        ("wash_join", Some(SecondBrushJoin::Wash), 1.0, true),
+        ("darken_join", Some(SecondBrushJoin::Darken), 1.0, true),
+        ("overlay_join", Some(SecondBrushJoin::Overlay), 1.0, true),
+    ] {
+        let mut r = WgpuRasterizer::new_native_headless(sdr).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.stroke_color = Some([red[0], red[1], red[2]]);
+        if let Some(j) = join {
+            style.second_brush = Some(Box::new(layer_render::SecondBrushStyle {
+                style: stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+                join: j,
+                strength,
+            }));
+        }
+        let mut child_out = make_dab([96.0, 64.0], 14.0, if mark_child { blue } else { red }, 1.0, 1.0).as_second_tip();
+        let mut child_in = make_dab([70.0, 64.0], 14.0, if mark_child { blue } else { red }, 1.0, 1.0).as_second_tip();
+        if mark_child {
+            child_out.live = child_out.live.with_base_colors(Some([blue, blue]));
+            child_in.live = child_in.live.with_base_colors(Some([blue, blue]));
+        }
+        let dabs = if join.is_some() {
+            vec![make_dab([64.0, 64.0], 14.0, red, 1.0, 1.0), child_in, child_out]
+        } else {
+            vec![make_dab([64.0, 64.0], 14.0, red, 1.0, 1.0)]
+        };
+        let b = make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent);
+        let pkt = FramePacket { reset_layers: true, dabs: &dabs, dab_batches: &[b], ..packet(doc.scene(), extent) };
+        let _ = crate::test_support::take_stamp_dab_bytes();
+        assert_eq!(r.plan_stamp_extra_bytes(pkt), 0, "{label}: zero extra bytes");
+        submit_ready(&mut r, pkt).unwrap();
+        let dab_bytes = crate::test_support::take_stamp_dab_bytes();
+        assert!(dab_bytes.iter().all(|&(_, tail)| tail == 0), "{label}: scalar child keeps empty second tail");
+        let a = r.stamp.active.as_ref().unwrap();
+        assert!(a.second_pigment.is_none(), "{label}: no second_pigment owner");
+        assert!(r.stamp.pools[StorageMode::ColorF32.index()].is_none(), "{label}: zero ColorF32 committed growth");
+        assert!(r.stamp.preview_pools[StorageMode::ColorF32.index()].is_none(), "{label}: zero ColorF32 preview growth");
+
+        let bp = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, dabs.len() as u32, style.clone(), extent);
+        assert_eq!(r.preflight_stamp_preview(&bp, &dabs, view(extent)), StampPreviewPreflight::Ready, "{label}: preview ready");
+        submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[bp], ..packet(doc.scene(), extent) }).unwrap();
+        assert!(r.stamp.active.as_ref().unwrap().second_pigment.is_none(), "{label}: no preview second_pigment");
+        assert!(r.stamp.preview_pools[StorageMode::ColorF32.index()].is_none(), "{label}: zero preview ColorF32 pool");
+
+        let px = canonical_pixels(&mut r);
+        let out_px = pixel_at(&px, extent[0], 96, 64);
+        if label == "fixed_normal" {
+            assert!(out_px[3] > 0.1 && out_px[0] > out_px[2] * 3.0, "{label}: paints outside main in red");
+        } else {
+            assert_eq!(out_px[3], 0.0, "{label}: does not paint outside main");
+        }
+        let active = r.stamp.active.take().unwrap();
+        r.stamp.retire_stroke(active, None);
+        assert_all_pools_idle_and_unique(&mut r, label);
     }
 }
