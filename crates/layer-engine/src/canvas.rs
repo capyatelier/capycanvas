@@ -5053,12 +5053,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     (!brush.is_stamp() || accepts_live_strength(brush, tool, mask), StrokeInk::from_brush(brush).flow)
                 };
                 if let Some((p, (takes_strength, down_flow))) = self.queued_contacts.iter_mut().rev()
-                    .filter_map(|(_, s, p)| { let t = s.tool_for(&event); p.as_mut().map(|p| (p, flow_for(&s.brush, t, queued_mask))) })
+                    .filter_map(|(_, s, p)| p.as_mut().filter(|p| p.down_key.0 == event.device_id && !p.ended).map(|p| {
+                        let t = s.tool_for(&event);
+                        (p, if queued_mask { flow_for(&s.brush.normalized_for_mask(), t, true) } else { flow_for(&s.brush, t, false) })
+                    }))
                     .chain(self.active_stroke.as_mut().and_then(|a| {
                         let info = flow_for(&a.brush, a.tool, matches!(a.target, SourceTarget::Coverage(_)));
-                        a.live_provisional.as_mut().map(|p| (p, info))
+                        a.live_provisional.as_mut().filter(|p| p.down_key.0 == event.device_id && !p.ended).map(|p| (p, info))
                     }))
-                    .find(|(p, _)| p.down_key.0 == event.device_id && !p.ended)
+                    .next()
                 {
                     p.ended = true;
                     if p.eligible {
@@ -31099,6 +31102,79 @@ mod tests {
             let (d24, _) = settle_and_dabs(&mut eng, BrushSnapshot { diameter: 24.0, ..acc }, 300_000_000);
             assert_eq!(d24, orig, "returning zoomed stroke to 24 restores exact original dabs");
         }
+    }
+
+    #[test]
+    fn live_edit_strength_cutoff_on_layer_mask_uses_normalized_brush() {
+        let mk = |seq: u64, phase: PenPhase, x: f32, ts_ms: u64| PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts_ms * 1_000_000, view_revision: 0,
+            surface_position: Point { x, y: 120.0 }, pressure: 1.0,
+            tilt_radians: [0.0; 2], twist_radians: 0.0, distance: 0.0, phase,
+            tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let mut air = default_brush(DefaultBrushPreset::Airbrush);
+        air.diameter = 24.0;
+        air.flow = 1.0;
+        air.spacing = 0.25;
+        air.path.continuous_rate_hz = 0.0;
+        air.stabilization.strength = 0.0;
+        air.mappings = Arc::from([]);
+        air.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+        air.rendering.alpha_threshold = 0.3;
+        assert!(air.has_strength_scaled_cutoff() && !air.normalized_for_mask().has_strength_scaled_cutoff());
+
+        let run_mask = |already_drawing: bool| {
+            let (mut input, mut eng) = engine("mask-cutoff", 512, 256);
+            let edit = mask_edit(&mut eng, [0; 2]);
+            eng.apply_edit(edit).unwrap();
+            eng.apply_edit(mask_target_edit(eng.document(), true)).unwrap();
+            eng.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            eng.set_brush(air.clone()).unwrap();
+            let down = StrokeInk::from_brush(&air);
+            let ev1 = mk(1, PenPhase::Down, 40.0, 10);
+            let ev2 = mk(2, PenPhase::Move, 120.0, 20);
+            input.push(ev1).unwrap();
+            eng.capture_queued_contact(ev1);
+            input.push(ev2).unwrap();
+            eng.capture_queued_contact(ev2);
+            if already_drawing {
+                eng.render_frame_at(25_000_000).unwrap();
+                assert!(eng.has_active_stroke());
+            }
+            let ev3 = mk(3, PenPhase::Move, 200.0, 30);
+            let ev4 = mk(4, PenPhase::Up, 260.0, 40);
+            input.push(ev3).unwrap();
+            eng.capture_queued_contact(ev3);
+            eng.queue_ink_change(ev3, StrokeInk { diameter: 48.0, flow: 0.5, ..down });
+            input.push(ev4).unwrap();
+            eng.capture_queued_contact_with(ev4, None, Some([48.0, 0.5]));
+            eng.render_frame_at(80_000_000).unwrap();
+            let acc = eng.live_edit_accepted_brush().unwrap().clone();
+            assert!((acc.diameter - 48.0).abs() < 1e-3, "drawing={already_drawing}: Size 48, got {}", acc.diameter);
+            assert!((acc.flow - 0.5).abs() < 1e-4, "drawing={already_drawing}: flow 0.5, got {}", acc.flow);
+            let drawn_end = eng.backend.persistent.last().unwrap().flow;
+            assert!((drawn_end - 0.5).abs() < 1e-3, "drawing={already_drawing}: drawn end 0.5, got {drawn_end}");
+
+            let mut next = acc.clone();
+            next.flow = 0.75;
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(next)), crate::LiveEditSubmitResult::Accepted);
+            eng.render_frame_at(120_000_000).unwrap();
+            let job = eng.take_live_edit_dab_job().expect("75% mask edit job");
+            let job_id = job.id;
+            let dabs = job.run().0.unwrap().0;
+            eng.complete_live_edit_dab_job(job_id, crate::LiveEditDabOutput(Ok((dabs, Rect::EMPTY))));
+            eng.backend.persistent.clear();
+            eng.render_frame_at(150_000_000).unwrap();
+            let flows: Vec<f32> = eng.backend.persistent.iter().map(|d| d.flow).collect();
+            assert!(!flows.is_empty());
+            assert!((flows.first().copied().unwrap() - 1.0).abs() < 1e-3 && (flows.last().copied().unwrap() - 0.75).abs() < 1e-3,
+                "drawing={already_drawing}: later 75% scales 100%->50% to 100%->75%, got first={} last={}",
+                flows.first().unwrap(), flows.last().unwrap());
+            flows
+        };
+        let quick = run_mask(false);
+        let slow = run_mask(true);
+        assert_eq!(quick, slow, "quick flick and slow stroke on mask match after later 75% edit");
     }
 
     #[test]
