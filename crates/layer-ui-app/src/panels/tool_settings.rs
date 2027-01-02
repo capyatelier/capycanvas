@@ -1477,17 +1477,11 @@ impl PanelModule for ToolSettingsPanel {
                     || 0,
                 )?;
                 match step {
-                    ctk::DirectStep::Down => self.levels_drag.as_ref().map(|d| {
-                        let value = d.payload.value_at(ev.pos[0]);
-                        let action = d.payload.model.gesture_action(d.payload.role, ContactPhase::Down, value);
-                        let surface = ctx.control_surface.unwrap_or(layer_ui::ControlSurface::LayerProperties);
-                        let cid = ctx.edits.begin(crate::panels::STREAM_LEVELS, d.payload.press);
-                        let intent = AppIntent::from(crate::panels::wrap_contact_action_in_group(
-                            surface, ctx.snapshot.map(|s| &s.controls), d.payload.reset.map(|r| r.entry_id), None,
-                            ctx.snapshot.map_or(0, |s| s.phone_turn_generation), ContactPhase::Down, cid, action,
-                        ));
-                        Update::intent(intent).with_capture()
-                    }),
+                    ctk::DirectStep::Down => {
+                        let (press, group, action) = self.levels_drag.as_ref().map(|d| (d.payload.press, d.payload.reset.map(|r| r.entry_id), d.payload.model.gesture_action(d.payload.role, ContactPhase::Down, d.payload.value_at(ev.pos[0]))))?;
+                        let Some(intent) = crate::panels::begin_press_contact(ctx, crate::panels::STREAM_LEVELS, press, group, action) else { self.levels_drag = None; return Some(Update::consumed().with_rebuild()); };
+                        Some(Update::intent(intent).with_capture())
+                    }
                     ctk::DirectStep::Move => self.levels_drag.as_ref().map(|d| {
                         d.payload.intent(ctx.edits, ContactPhase::Move, d.payload.value_at(ev.pos[0])).map_or_else(Update::consumed, Update::intent)
                     }),

@@ -242,7 +242,7 @@ impl PropertiesPanel {
                     target: CurveEditorTarget::Effect { layer: *layer_id, key: key.into() },
                     action: curve_contact(rect, *inset, *epoch, ContactPhase::Down, event.pos, pick_radius),
                 };
-                let msg = super::begin_press_contact(ctx, super::STREAM_CURVE, press, ui);
+                let Some(msg) = super::begin_press_contact(ctx, super::STREAM_CURVE, press, None, ui) else { return Some(Update::consumed().with_rebuild()); };
                 *curve_drag = Some(drag);
                 Some(Update::intent(msg).with_capture())
             }

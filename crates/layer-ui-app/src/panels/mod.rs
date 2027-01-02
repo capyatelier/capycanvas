@@ -1311,33 +1311,20 @@ pub(crate) fn alloc_contact_id(stream: u64) -> layer_ui::ContactId {
     layer_ui::ContactId::new(stream, std::num::NonZeroU64::new(serial).unwrap())
 }
 
-pub(crate) fn wrap_contact_action(
-    surface: layer_ui::ControlSurface, controls: Option<&layer_ui::ControlOffers>, turn: u64,
-    phase: ContactPhase, cid: layer_ui::ContactId, action: UiAction,
-) -> UiAction {
-    wrap_contact_action_in_group(surface, controls, None, None, turn, phase, cid, action)
+pub(crate) fn match_contact_down(surface: layer_ui::ControlSurface, captured: Option<&layer_ui::ControlOffers>, live: Option<&layer_ui::ControlOffers>, group: Option<u64>, action: &UiAction) -> Option<layer_ui::ControlRef> {
+    match captured {
+        Some(cap) => live.unwrap_or(cap).refresh_action_ref(cap, surface, group, action),
+        None => Some(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 }),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn wrap_contact_action_in_group(
-    surface: layer_ui::ControlSurface, controls: Option<&layer_ui::ControlOffers>, group: Option<u64>,
-    matched: Option<layer_ui::ControlRef>, turn: u64,
-    phase: ContactPhase, cid: layer_ui::ContactId, action: UiAction,
-) -> UiAction {
-    match phase {
-        ContactPhase::Down => {
-            let source = matched.or_else(|| controls.and_then(|c| {
-                group.and_then(|g| c.find_action_in_group(surface, g, &action)).or_else(|| c.find_action(surface, &action))
-            })).unwrap_or_else(|| {
-                debug_assert!(controls.is_none(), "enabled control on {surface:?} has no live binding: {action:?}");
-                layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 }
-            });
-            layer_ui::ControlInput::down(source, cid, turn, action)
-        }
+pub(crate) fn wrap_contact_action(down: Option<layer_ui::ControlRef>, turn: u64, phase: ContactPhase, cid: layer_ui::ContactId, action: UiAction) -> Option<UiAction> {
+    Some(match phase {
+        ContactPhase::Down => layer_ui::ControlInput::down(down?, cid, turn, action),
         ContactPhase::Move => layer_ui::ControlInput::moved(cid, action),
         ContactPhase::Up => layer_ui::ControlInput::up(cid, action),
         ContactPhase::Cancel => layer_ui::ControlInput::cancel(cid),
-    }
+    })
 }
 
 pub(crate) fn wrap_contact_tail(contact: Option<layer_ui::ContactId>, phase: ContactPhase, action: UiAction) -> AppIntent {
@@ -1370,22 +1357,20 @@ pub(crate) fn brush_rail_reset(contact: layer_ui::ContactId, (setting, reset): B
     })
 }
 
-pub(crate) fn begin_press_contact(ctx: &mut PanelEventCtx<'_>, stream: u64, press: ctk::PressId, action: UiAction) -> AppIntent {
-    let Some(surface) = ctx.control_surface.or_else(|| action.is_contact_action().then_some(layer_ui::ControlSurface::LayerProperties)) else {
-        return AppIntent::from(action);
-    };
+pub(crate) fn begin_press_contact(ctx: &mut PanelEventCtx<'_>, stream: u64, press: ctk::PressId, group: Option<u64>, action: UiAction) -> Option<AppIntent> {
+    let Some(surface) = ctx.control_surface.or_else(|| action.is_contact_action().then_some(layer_ui::ControlSurface::LayerProperties)) else { return Some(AppIntent::from(action)); };
+    let source = match_contact_down(surface, ctx.snapshot.map(|s| &s.controls), ctx.live_snapshot.map(|s| &s.controls), group, &action)?;
     let cid = ctx.edits.begin(stream, press);
     let turn = ctx.snapshot.map_or(0, |s| s.phone_turn_generation);
-    AppIntent::from(wrap_contact_action(surface, ctx.snapshot.map(|s| &s.controls), turn, ContactPhase::Down, cid, action))
+    Some(AppIntent::from(layer_ui::ControlInput::down(source, cid, turn, action)))
 }
 
-pub(crate) fn begin_panel_contact(ctx: &PanelEventCtx<'_>, stream: u64, action: UiAction) -> (Option<layer_ui::ContactId>, AppIntent) {
-    let Some(surface) = ctx.control_surface.or_else(|| action.is_contact_action().then_some(layer_ui::ControlSurface::LayerProperties)) else {
-        return (None, AppIntent::from(action));
-    };
+pub(crate) fn begin_panel_contact(ctx: &PanelEventCtx<'_>, stream: u64, group: Option<u64>, action: UiAction) -> Option<(Option<layer_ui::ContactId>, AppIntent)> {
+    let Some(surface) = ctx.control_surface.or_else(|| action.is_contact_action().then_some(layer_ui::ControlSurface::LayerProperties)) else { return Some((None, AppIntent::from(action))); };
+    let source = match_contact_down(surface, ctx.snapshot.map(|s| &s.controls), ctx.live_snapshot.map(|s| &s.controls), group, &action)?;
     let cid = alloc_contact_id(stream);
     let turn = ctx.snapshot.map_or(0, |s| s.phone_turn_generation);
-    (Some(cid), AppIntent::from(wrap_contact_action(surface, ctx.snapshot.map(|s| &s.controls), turn, ContactPhase::Down, cid, action)))
+    Some((Some(cid), AppIntent::from(layer_ui::ControlInput::down(source, cid, turn, action))))
 }
 
 pub(crate) fn scope_panel_intent(ctx: &PanelEventCtx<'_>, action: UiAction) -> AppIntent {
@@ -1423,6 +1408,10 @@ pub fn handle_slider_group_pointer(
         }),
         _ => None,
     };
+    let matched_down = if pointer_to_contact(event.phase) == ContactPhase::Down && let Some(hit) = &slider_hit && let Some(s) = slider_surface(ctx_surface, hit.id)
+        && let AppIntent::Session(SessionCommand::Ui { action, .. }) = slider_msg_with_gesture(hit.id, ContactPhase::Down, hit.value, 0) {
+        Some(match match_contact_down(s, controls, live_controls, parts.bar_reset_for_key(panel_mount, &PanelPartKey::Slider(hit.id.clone())).map(|r| r.entry_id), &action) { Some(r) => r, None => return Some(Update::consumed().with_rebuild()) })
+    } else { None };
     let mut reset_id = None;
     let next_action_seq = &mut *ctx.next_action_seq;
     let edits = &mut *ctx.edits;
@@ -1430,7 +1419,7 @@ pub fn handle_slider_group_pointer(
         |id, phase, val, press| {
             let contact = pointer_to_contact(phase);
             let bar_reset = parts.bar_reset_for_key(panel_mount, &PanelPartKey::Slider(id.clone()));
-            if let Some(surface) = slider_surface(ctx_surface, id)
+            if slider_surface(ctx_surface, id).is_some()
                 && let AppIntent::Session(SessionCommand::Ui { action, .. }) = slider_msg_with_gesture(id, contact, val, 0)
             {
                 let cid = edits.step(STREAM_PANEL_SLIDER, contact, press)?;
@@ -1441,9 +1430,7 @@ pub fn handle_slider_group_pointer(
                     let fb = Some(layer_ui::ControlInput::Up { id: cid, action: Box::new(action) });
                     return Some(AppIntent::from(layer_ui::ControlInput::double_tap_reset(reset.control, fb)));
                 }
-                return Some(AppIntent::from(wrap_contact_action_in_group(
-                    surface, controls, bar_reset.map(|r| r.entry_id), None, turn, contact, cid, action,
-                )));
+                return wrap_contact_action(matched_down, turn, contact, cid, action).map(AppIntent::from);
             }
             if matches!(id, SliderId::ProofNumber { .. }) {
                 let cid = edits.step(STREAM_PROOF_NUMBER, contact, press)?;
@@ -1545,10 +1532,7 @@ impl NumericPanelControls {
         let (panel, secondary) = (self.panel, self.secondary);
         self.revision = self.revision.wrapping_add(u64::from(upd.rebuild) + u64::from(upd.ime_changed));
         let (controls, live_controls, turn) = (snap.map(|s| &s.controls), live_snap.or(snap).map(|s| &s.controls), snap.map_or(0, |s| s.phone_turn_generation));
-        let refresh = |surface, group, action: &UiAction| match (controls, live_controls) {
-            (Some(cap), Some(live)) => live.refresh_action_ref(cap, surface, group, action).map(Some),
-            _ => Some(None),
-        };
+        let refresh = |surface, group, action: &UiAction| controls.map_or(Some(None), |_| match_contact_down(surface, controls, live_controls, group, action).map(Some));
         let mut editor_target = self.edit_target.take_if(|t| self.state.editing_id() != Some(&t.id));
         upd.flat_map(|action| match action {
             NumericControlAction::FocusEdit(id) => {
@@ -1589,13 +1573,13 @@ impl NumericPanelControls {
                 {
                     let (cid, matched) = match contact {
                         ContactPhase::Down => {
-                            let Some(matched) = refresh(surface, reset.map(|r| r.entry_id), &ui) else { return Update::consumed().with_rebuild(); };
-                            (edits.as_deref_mut().map(|e| e.begin(STREAM_NUMERIC_CONTROL, press)), matched)
+                            let Some(matched) = match_contact_down(surface, controls, live_controls, reset.map(|r| r.entry_id), &ui) else { return Update::consumed().with_rebuild(); };
+                            (edits.as_deref_mut().map(|e| e.begin(STREAM_NUMERIC_CONTROL, press)), Some(matched))
                         }
                         _ => (edits.as_deref().and_then(|e| e.get(press)), None),
                     };
                     let Some(cid) = cid else { return Update::consumed().with_rebuild(); };
-                    AppIntent::from(wrap_contact_action_in_group(surface, controls, reset.map(|r| r.entry_id), matched, turn, contact, cid, ui))
+                    AppIntent::from(match wrap_contact_action(matched, turn, contact, cid, ui) { Some(ui) => ui, None => return Update::consumed().with_rebuild() })
                 } else {
                     slider_msg_with_gesture(&id, contact, value, press.serial.get())
                 };

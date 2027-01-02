@@ -16731,3 +16731,279 @@ fn a_held_document_dial_finishes_at_pen_down_and_commits_separately() {
         (paper_light, |a, b| (a - b).abs() < 1e-3, |v| assert!((v - 180.0).abs() < 2.0, "Paper stayed open after non-real Downs")),
     );
 }
+
+#[test]
+fn two_sliders_held_together_in_brush_settings_survive_undo_offer_revision_and_refuse_preset_switch() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use layer_ui::BrushSettingsSection;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let setup = || -> ReproHarness {
+        let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 960.0], WorkspacePreset::Illustrator);
+        for action in [
+            UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 },
+            UiAction::BrushSettings { action: BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Tip } },
+            UiAction::SetToolSetting { id: "size".into(), value: 60.0 },
+            UiAction::SetToolSetting { id: "roundness".into(), value: 0.28 },
+        ] {
+            h.dispatch_and_publish(action);
+        }
+        assert!(h.snap.brush_settings.as_ref().unwrap().can_undo, "brush Undo must be enabled");
+        assert_eq!(h.session.engine().undo_len(), 0, "no stroke in document");
+        h
+    };
+    let find_brush_slider = |h: &ReproHarness, id: &'static str| -> (ctk_scene::Rect, layer_ui::NumericControl) {
+        let numeric = h.snap.brush_settings.as_ref().expect("brush settings")
+            .row(id).unwrap_or_else(|| panic!("brush setting row {id}")).setting.numeric.clone();
+        let layout = h.host.latest_layout();
+        let rect = layout.hits.iter().find_map(|(r, hit)| {
+            matches!(
+                layout.parts.form_part(*hit),
+                Some(FormPart { item: DialogItem::Brush(BrushItem::Setting(sid)), target: FormTarget::Slider }) if sid == id
+            ).then_some(*r)
+        }).unwrap_or_else(|| panic!("Brush Settings slider {id}"));
+        (rect, numeric)
+    };
+    let target_angle = 86.0_f64.to_radians();
+
+    for angle_first in [true, false] {
+        let case = if angle_first { "angle_first" } else { "size_first" };
+        let mut h = setup();
+        h.present(1);
+        let rev0 = h.snap.controls.surface_revision(ControlSurface::BrushSettings);
+        let (sz_r, sz_num) = find_brush_slider(&h, "size");
+        let (an_r, an_num) = find_brush_slider(&h, "angle");
+        let sz0 = slider_point_for(sz_r, &sz_num, 60.0);
+        let an0 = slider_point_for(an_r, &an_num, 0.0);
+
+        assert_eq!(h.send_touch(1, PointerPhase::Down, an0, 10), 0, "{case}: angle Down waits for slop");
+        assert_eq!(h.send_touch(2, PointerPhase::Down, sz0, 10), 0, "{case}: size Down waits for slop");
+        if angle_first {
+            assert!(h.send_touch(1, PointerPhase::Move, [an0[0] + 10.0, an0[1]], 16) > 0, "{case}: angle crosses slop first");
+            assert_eq!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 7.0, sz0[1]], 16), 0, "{case}: size still under slop");
+        } else {
+            assert!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 10.0, sz0[1]], 16) > 0, "{case}: size crosses slop first");
+            assert_eq!(h.send_touch(1, PointerPhase::Move, [an0[0] + 7.0, an0[1]], 16), 0, "{case}: angle still under slop");
+        }
+        h.apply_pending_up_to(None);
+        h.present(2);
+        assert_ne!(
+            h.snap.controls.surface_revision(ControlSurface::BrushSettings), rev0,
+            "{case}: holding first slider must bump Brush Settings offer revision"
+        );
+        assert!(!h.snap.brush_settings.as_ref().unwrap().can_undo, "{case}: brush Undo disabled while held");
+
+        if angle_first {
+            assert!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 12.0, sz0[1]], 16) > 0, "{case}: late size drag admitted");
+        } else {
+            assert!(h.send_touch(1, PointerPhase::Move, [an0[0] + 12.0, an0[1]], 16) > 0, "{case}: late angle drag admitted");
+        }
+        let an_end = slider_point_for(an_r, &an_num, target_angle);
+        let sz_end = slider_point_for(sz_r, &sz_num, 185.0);
+        assert!(h.send_touch(1, PointerPhase::Move, an_end, 16) > 0);
+        assert!(h.send_touch(2, PointerPhase::Move, sz_end, 16) > 0);
+        h.apply_pending_up_to(None);
+        h.present(3);
+
+        assert_eq!(h.snap.controls.active_contacts.len(), 2, "{case}: two active contacts while held");
+        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: held size ~185, got {}", h.session.state().brush.diameter);
+        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: held angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+
+        let _ = h.send_touch(1, PointerPhase::Up, an_end, 16);
+        let _ = h.send_touch(2, PointerPhase::Up, sz_end, 16);
+        h.apply_pending_up_to(None);
+        h.present(4);
+
+        assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: persisted size ~185, got {}", h.session.state().brush.diameter);
+        assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: persisted angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+        assert!(h.snap.controls.active_contacts.is_empty(), "{case}: both active contacts cleared after release");
+        assert!(!h.host.has_pointer_capture(), "{case}: no leaked pointer capture");
+    }
+
+    let mut h = setup();
+    h.present(1);
+    let (sz_r, sz_num) = find_brush_slider(&h, "size");
+    let sz0 = slider_point_for(sz_r, &sz_num, 60.0);
+    let sz_end = slider_point_for(sz_r, &sz_num, 185.0);
+    assert_eq!(h.send_touch(1, PointerPhase::Down, sz0, 10), 0);
+    assert_eq!(h.send_touch(1, PointerPhase::Move, [sz0[0] + 6.0, sz0[1]], 16), 0);
+
+    h.apply_user([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }]);
+    h.present(2);
+    let pencil_diam = h.session.state().brush.diameter;
+
+    let _ = h.send_touch(1, PointerPhase::Move, sz_end, 16);
+    assert!(
+        h.pending.iter().all(|(_, c)| matches!(c, crate::SessionCommand::Ui { action: UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }, .. })),
+        "preset switch must refuse pending Size drag without sending any control action: {:?}", h.pending
+    );
+    let _ = h.build();
+    let size_node = OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Setting("size")), target: FormTarget::Slider }).node().expect("size slider node");
+    let shown = h.host.build_accessibility_tree().nodes.into_iter()
+        .find_map(|(id, node)| (id == size_node).then(|| node.numeric_value()).flatten())
+        .expect("Brush Settings size slider numeric_value");
+    assert!((shown as f32 - pencil_diam).abs() < 0.5, "refused Down must show no local value (shown={shown}, expected={pencil_diam})");
+    assert_eq!(h.send_touch(1, PointerPhase::Up, sz_end, 16), 0);
+    h.apply_pending_up_to(None);
+    assert!(!h.host.has_active_drag(), "refused Down leaves no active drag after lift");
+    assert!(!h.host.has_pointer_capture(), "refused Down leaves no pointer capture after lift");
+    assert!((h.session.state().brush.diameter - pencil_diam).abs() < 0.5);
+}
+
+#[cfg(test)]
+fn assert_two_sliders_across_offer_revision(in_canvas_bar: bool) {
+    let target_angle = 86.0_f64.to_radians();
+    let a11y_rect = |h: &mut ReproHarness, author: &str| -> Option<ctk_scene::Rect> {
+        h.host.build_accessibility_tree().nodes.iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+    };
+    let find_popover_slider = |h: &ReproHarness, id: &'static str| -> (ctk_scene::Rect, layer_ui::NumericControl, f32) {
+        let layout = h.host.latest_layout();
+        layout.hits.iter_owned().find_map(|(rect, owner, hit)| {
+            if !matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBarPopover, _)) {
+                return None;
+            }
+            match layout.parts.panel(*hit) {
+                Some((_, PanelPart::Slider { id: crate::SliderId::ToolSetting(sid), track_offset, numeric, value, .. })) if *sid == *id =>
+                    Some((track_offset.translate(rect.x, rect.y), numeric.clone(), value)),
+                _ => None,
+            }
+        }).unwrap_or_else(|| panic!("SettingsBarPopover slider {id}"))
+    };
+    let find_panel_slider_val = |h: &ReproHarness, id: &'static str| -> f32 {
+        let layout = h.host.latest_layout();
+        layout.hits.iter_owned().find_map(|(_, owner, hit)| {
+            if matches!(owner, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar | crate::hit::PanelSlot::SettingsBarPopover, _)) {
+                return None;
+            }
+            match layout.parts.panel(*hit) {
+                Some((layer_ui::Panel::ToolSettings, PanelPart::Slider { id: crate::SliderId::ToolSetting(sid), value, .. })) if *sid == *id => Some(value),
+                _ => None,
+            }
+        }).unwrap_or_else(|| panic!("ToolSettings slider value {id}"))
+    };
+
+    let surface = if in_canvas_bar { ControlSurface::SettingsBar } else { ControlSurface::ToolPanel };
+    let case = if in_canvas_bar { "canvas_bar" } else { "tool_panel" };
+    let make_harness = || -> ReproHarness {
+        let preset = if in_canvas_bar { WorkspacePreset::Painter } else { WorkspacePreset::Illustrator };
+        let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 1200.0], preset);
+        for action in [
+            UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 },
+            UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "angle".into() } },
+            UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "roundness".into() } },
+            UiAction::SetToolSetting { id: "size".into(), value: 60.0 },
+            UiAction::SetToolSetting { id: "roundness".into(), value: 0.28 },
+        ] {
+            h.dispatch_and_publish(action);
+        }
+        if in_canvas_bar {
+            if !h.session.state().workspace.layout.tool_settings_bar {
+                h.dispatch_and_publish(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+            }
+            let _ = h.build();
+            let more_r = a11y_rect(&mut h, "settings-bar-more").expect("settings-bar-more button");
+            let center = ReproHarness::center(more_r);
+            let _ = h.send_mouse(PointerPhase::Down, center, 10);
+            let _ = h.send_mouse(PointerPhase::Up, center, 10);
+            let scene = h.build();
+            assert!(scene.scene.hit_regions.popover().is_some(), "canvas bar More popover open");
+        }
+        h
+    };
+    let slider_track = |h: &ReproHarness, id: &'static str| -> (ctk_scene::Rect, layer_ui::NumericControl) {
+        if in_canvas_bar {
+            let (tr, num, _) = find_popover_slider(h, id);
+            (tr, num)
+        } else {
+            let (_, tr, num) = find_tool_panel_slider(h, id);
+            (tr, num)
+        }
+    };
+
+    let mut h = make_harness();
+    h.present(1);
+    let rev0 = h.snap.controls.surface_revision(surface);
+    let (sz_r, sz_num) = slider_track(&h, "size");
+    let (an_r, an_num) = slider_track(&h, "angle");
+    let sz0 = slider_point_for(sz_r, &sz_num, 60.0);
+    let an0 = slider_point_for(an_r, &an_num, 0.0);
+
+    assert_eq!(h.send_touch(1, PointerPhase::Down, an0, 10), 0, "{case}: angle Down waits for slop");
+    assert_eq!(h.send_touch(2, PointerPhase::Down, sz0, 10), 0, "{case}: size Down waits for slop");
+    assert!(h.send_touch(1, PointerPhase::Move, [an0[0] + 10.0, an0[1]], 16) > 0, "{case}: angle crosses slop first");
+    assert_eq!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 7.0, sz0[1]], 16), 0, "{case}: size still under slop");
+    h.apply_pending_up_to(None);
+    h.dispatch_and_publish(UiAction::SetToolSetting { id: "roundness".into(), value: 1.0 });
+    h.present(2);
+    assert_ne!(
+        h.snap.controls.surface_revision(surface), rev0,
+        "{case}: clearing roundness reset dot must bump {surface:?} offer revision"
+    );
+
+    assert!(h.send_touch(2, PointerPhase::Move, [sz0[0] + 12.0, sz0[1]], 16) > 0, "{case}: late size drag admitted");
+    let an_end = slider_point_for(an_r, &an_num, target_angle);
+    let sz_end = slider_point_for(sz_r, &sz_num, 185.0);
+    assert!(h.send_touch(1, PointerPhase::Move, an_end, 16) > 0);
+    assert!(h.send_touch(2, PointerPhase::Move, sz_end, 16) > 0);
+    h.apply_pending_up_to(None);
+    h.present(3);
+
+    assert_eq!(h.snap.controls.active_contacts.len(), 2, "{case}: two active contacts while held");
+    assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: held size ~185, got {}", h.session.state().brush.diameter);
+    assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: held angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+
+    let _ = h.send_touch(1, PointerPhase::Up, an_end, 16);
+    let _ = h.send_touch(2, PointerPhase::Up, sz_end, 16);
+    h.apply_pending_up_to(None);
+    h.present(4);
+
+    assert!((h.session.state().brush.diameter - 185.0).abs() < 4.0, "{case}: persisted size ~185, got {}", h.session.state().brush.diameter);
+    assert!((h.session.engine().configured_brush().angle_radians - target_angle as f32).abs() < 0.08, "{case}: persisted angle ~86 deg, got {}", h.session.engine().configured_brush().angle_radians.to_degrees());
+    assert!(h.snap.controls.active_contacts.is_empty(), "{case}: active contacts cleared");
+    assert!(!h.host.has_pointer_capture(), "{case}: no leaked pointer capture");
+
+    let mut h = make_harness();
+    h.present(1);
+    let (sz_r, sz_num) = slider_track(&h, "size");
+    let sz0 = slider_point_for(sz_r, &sz_num, 60.0);
+    let sz_end = slider_point_for(sz_r, &sz_num, 185.0);
+    assert_eq!(h.send_touch(1, PointerPhase::Down, sz0, 10), 0);
+    assert_eq!(h.send_touch(1, PointerPhase::Move, [sz0[0] + 6.0, sz0[1]], 16), 0);
+
+    h.apply_user([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Pencil as u32 }]);
+    h.present(2);
+    let pencil_diam = h.session.state().brush.diameter;
+
+    assert_eq!(h.send_touch(1, PointerPhase::Move, sz_end, 16), 0, "{case}: preset switch must refuse pending Size drag");
+    assert!(h.pending.is_empty());
+    let scene = h.build();
+    if in_canvas_bar && scene.scene.hit_regions.popover().is_none() {
+        let more_r = a11y_rect(&mut h, "settings-bar-more").expect("settings-bar-more button");
+        let center = ReproHarness::center(more_r);
+        let _ = h.send_mouse(PointerPhase::Down, center, 10);
+        let _ = h.send_mouse(PointerPhase::Up, center, 10);
+        let _ = h.build();
+    }
+    let shown = if in_canvas_bar { find_popover_slider(&h, "size").2 } else { find_panel_slider_val(&h, "size") };
+    assert!((shown - pencil_diam).abs() < 0.5, "{case}: refused Down must show no local value (shown={shown}, expected={pencil_diam})");
+    assert_eq!(h.send_touch(1, PointerPhase::Up, sz_end, 16), 0);
+    assert!(!h.host.has_active_drag(), "{case}: refused Down leaves no active drag after lift");
+    assert!(!h.host.has_pointer_capture(), "{case}: refused Down leaves no pointer capture after lift");
+    assert!((h.session.state().brush.diameter - pencil_diam).abs() < 0.5);
+}
+
+#[test]
+fn two_sliders_held_together_in_tool_panel_survive_offer_revision_and_refuse_preset_switch() {
+    assert_two_sliders_across_offer_revision(false);
+}
+
+#[test]
+fn two_sliders_held_together_in_canvas_bar_survive_offer_revision_and_refuse_preset_switch() {
+    assert_two_sliders_across_offer_revision(true);
+}

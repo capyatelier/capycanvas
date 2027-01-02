@@ -13,6 +13,9 @@ const POLICY_GRADIENT_FAST_STEPS: f64 = 10.0;
 pub(crate) fn position_action(target: &GradientDestination, index: usize, operation: NumericOperation, phase: Option<ContactPhase>) -> AppIntent {
     target.edit_action(GradientEdit::Position { index, operation }, phase).into()
 }
+fn gradient_group(ctx: &PanelEventCtx<'_>, target: &GradientDestination) -> Option<u64> {
+    ctx.bar_slot.and_then(|s| ctx.snapshot?.controls.resolve_bar_reset(s, match target { GradientDestination::Tool { .. } => "gradient", GradientDestination::Effect { key, .. } => key })).map(|r| r.entry_id)
+}
 
 struct StopDrag {
     press: ctk::PressId,
@@ -93,7 +96,7 @@ impl GradientEditor {
                 if self.drag.as_ref().is_some_and(|d| event.yields_to(d.press)) { return Some(Update::consumed()); }
                 let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
                 let press = event.press_or_alloc();
-                let intent = super::begin_press_contact(ctx, super::STREAM_GRADIENT, press, target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)));
+                let Some(intent) = super::begin_press_contact(ctx, super::STREAM_GRADIENT, press, gradient_group(ctx, target), target.edit_action(contact.initial_edit(), Some(ContactPhase::Down))) else { return Some(Update::consumed().with_rebuild()); };
                 let tap_color = tap_color.as_ref()
                     .filter(|_| contact.existing_stop().is_some())
                     .map(|base| color_target(target, contact.index, base));
@@ -177,7 +180,7 @@ impl GradientEditor {
                                         held.key = ctk::HeldKey::new(key, *repeat, *now_ns);
                                         update.merge(held.edit(steps, ContactPhase::Move));
                                     } else {
-                                        let (control_contact, intent) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, target.edit_action(GradientEdit::step_stop(*selected, steps), Some(ContactPhase::Down)));
+                                        let Some((control_contact, intent)) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, gradient_group(ctx, target), target.edit_action(GradientEdit::step_stop(*selected, steps), Some(ContactPhase::Down))) else { return Some(update.with_consumed(true).with_rebuild()); };
                                         self.held = Some(HeldStop { target: target.clone(), index: *selected, node: *node, key: ctk::HeldKey::new(key, *repeat, *now_ns), control_contact });
                                         update.merge(Update::intent(intent));
                                     }
